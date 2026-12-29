@@ -1,1 +1,130 @@
-# claude-file-connector
+# Claude File Connector
+
+A **free remote MCP connector** for **claude.ai** (all Claude models, including Sonnet)
+that lets Claude **download files from websites and read them inside the chat** —
+web pages, PDFs, text/Markdown/CSV/JSON files, Word/Excel/PowerPoint documents,
+**images Claude can see**, and **videos analysed frame-by-frame** (with subtitles when present).
+
+It is designed so the downloads are **copyright-safe**: full text is only returned for
+openly-licensed or trusted open sources, pirated/paywalled sources are blocked, and
+`robots.txt` is respected.
+
+---
+
+## What Claude gets
+
+| Tool | What it does |
+|---|---|
+| `download_file(url, max_chars)` | Downloads one URL and returns its extracted text + licence verdict. |
+| `inspect_url_license(url)` | Checks licence/robots status and content type first — call before downloading unknown sources. |
+| `download_multiple_files(urls, max_chars_per_file)` | Downloads up to 10 URLs in one call (small reading lists). |
+| `download_image(url, max_dimension)` | Downloads an image (JPG/PNG/WebP/GIF/BMP/TIFF) and returns it as a picture Claude can **see**, plus licence metadata. |
+| `inspect_media_url(url)` | HEAD-based check for image/video links: kind, size, licence verdict — before downloading. |
+| `download_video_frames(url, frame_count, max_dimension)` | Downloads a direct video file (MP4/WebM/MOV/MKV/AVI, ≤50 MB) and returns evenly-spaced **frames as images** + duration/stream info + embedded subtitles as text. |
+
+### Media notes
+- **Images** are auto-oriented (EXIF), resized to ≤1568 px on the longest side, and returned in Claude's vision format. Animated GIFs return their first frame. SVG/HEIC may not decode — for SVG, `download_file` can read the markup.
+- **Video:** MCP has no raw-video type, so Claude receives frames (timestamps listed in the metadata) and any subtitle track. Ask it e.g. *"What's happening in this video?"* or *"Find the frame where the title appears."* Direct file URLs only — YouTube/Vimeo **page** links aren't supported (use the direct .mp4/.webm link from open sources such as Wikimedia Commons or the Internet Archive).
+- The same copyright policy applies: open-licence/trusted media is marked safe with attribution; unknown-licence media is shown for **analysis only** with a warning to verify rights before reuse.
+
+Example prompts in Claude after connecting:
+
+> Use `download_file` to download https://en.wikipedia.org/wiki/Photosynthesis and summarise it.
+>
+> Check `inspect_url_license` for https://arxiv.org/pdf/1706.03762 and then download it and explain the Transformer paper.
+>
+> Download these three URLs with `download_multiple_files` and compare them: …
+>
+> Use `download_image` to look at https://commons.wikimedia.org/wiki/Special:FilePath/NGC_4414_(NASA-med).jpg?width=512 and describe the galaxy.
+>
+> Use `download_video_frames` on this direct MP4 link and tell me what happens over time: https://…/some-open-video.mp4
+
+## Copyright safeguards (built in)
+
+1. **Open licence required for full text** — Creative Commons (CC0 / CC-BY family),
+   public domain, MIT / Apache / BSD / GPL, or trusted open hosts
+   (`.gov` sites, Wikipedia/Wikimedia, arXiv, PLOS, Frontiers, MDPI, OpenStreetMap, EU/UN/WHO…).
+2. **Unknown licence → short excerpt only** (~3,000 chars) with a warning to verify
+   rights before copying or republishing. Claude is instructed to quote briefly, not reproduce large amounts.
+3. **Pirate/paywall domains blocked** (Sci-Hub, Library Genesis, The Pirate Bay, Z-Library, etc.).
+4. **`robots.txt` honoured** for pages/documents (direct media on trusted open hosts such as Wikimedia/.gov is exempt — their robots rules target crawlers, while the files are openly licensed for direct linking), redirects re-validated, private/localhost addresses blocked (SSRF protection).
+5. **Size caps** — 15 MB per file, text truncated to 50,000 chars max — keeps the free tier safe.
+
+## Deploy on Render (free) — about 5 minutes
+
+### 1. Put the code on GitHub
+Create a new GitHub repository, upload everything in this folder
+(`server.py`, `requirements.txt`, `render.yaml`, `README.md`, `LICENSE`, `.gitignore`),
+and commit to the `main` branch.
+
+### 2. Create the Render service
+1. Sign up / log in at <https://render.com> with GitHub.
+2. **Dashboard → New → Web Service** → connect the repo.
+   *(Or Dashboard → New → Blueprint if you want Render to read `render.yaml` automatically.)*
+3. Settings:
+   - **Name:** pick something unique, e.g. `claude-file-connector` — your URL becomes
+     `https://claude-file-connector.onrender.com` (if taken, Render adds a suffix).
+   - **Runtime:** Python 3
+   - **Build Command:** `pip install -r requirements.txt`
+   - **Start Command:** `python server.py`
+   - **Instance type:** Free
+4. Click **Create Web Service** and wait for the first deploy to go **Live**.
+
+### 3. Verify it works
+Open `https://YOUR-SERVICE.onrender.com/health` in a browser.
+You should see JSON like `{"status":"ok", …}`.
+
+> On the free plan the service sleeps after inactivity — the first Claude
+> request after a break can take ~30–60 seconds to wake it. That's normal.
+
+### 4. Connect it to Claude (claude.ai)
+1. In Claude: **Settings → Connectors → Add custom connector**.
+2. **Name:** `File Downloader`
+3. **Remote MCP server URL:** `https://YOUR-SERVICE.onrender.com/mcp`
+   ← note the trailing `/mcp` — that is the connector endpoint.
+4. Click **Add**. If asked about authentication, choose **No authentication**
+   (this connector is designed to be used without an API key; anyone with the
+   URL could use it, so keep the URL private and pick a non-obvious service name).
+5. Start a chat, make sure the connector is enabled, and try:
+   *"Use download_file to download https://en.wikipedia.org/wiki/Artificial_intelligence and summarise the history section."*
+
+## Run it locally (optional, for Claude Desktop)
+
+```bash
+pip install -r requirements.txt
+python server.py            # listens on http://localhost:8000/mcp
+```
+
+For **Claude Desktop** (stdio servers), wrap it with `mcp-remote` or run the
+`download_file` logic via a local stdio shim — for **claude.ai** the hosted
+Render URL above is all you need, no API keys anywhere.
+
+## Configuration (environment variables)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT` | `8000` | Set automatically by Render; for local runs. |
+| `MAX_DOWNLOAD_MB` | `15` | Hard cap per file download. |
+| `DEFAULT_MAX_CHARS` | `30000` | Default text returned per file. |
+| `MAX_VIDEO_MB` | `50` | Hard cap per video download (frames are extracted server-side; the video itself is never sent to Claude). |
+
+## Limits & troubleshooting
+
+- **"Too large"** — files over 15 MB are refused. Prefer the PDF/text version of a source.
+- **Binary files** (audio, `.zip`, archives) are reported but not parsed — ask Claude to fetch the source page instead. (Images and video are handled by the dedicated media tools.)
+- **Video page links (YouTube etc.)** — paste the direct `.mp4`/`.webm` file URL instead; page scraping is against those sites' terms.
+- **Image returns text but no picture?** — make sure you're using a vision-capable Claude model/chat (all current Sonnet models are); the image is delivered as MCP image content.
+- **Connector shows as disconnected in Claude** — open your Render URL `/health`; if it responds, re-add the connector with the exact `https://….onrender.com/mcp` URL (no trailing spaces, HTTPS required).
+- **First message is slow** — free-tier wake-up; subsequent calls are fast.
+- **Licence shows `unknown_license`** — the excerpt is for review only. If the content is genuinely open (e.g. a university PDF with a CC notice), the detector looks for CC/public-domain/MIT/Apache/BSD/GPL wording in the page or document.
+
+## Files
+
+- `server.py` — the MCP server (FastMCP, Streamable HTTP).
+- `requirements.txt` — Python dependencies (all free/open-source).
+- `render.yaml` — one-click Render Blueprint config.
+- `LICENSE` — MIT, for this connector's own code.
+
+*Licence note: this project only helps retrieve content that its publisher has
+made available under open terms. You are still responsible for following each
+source's licence (attribution, share-alike, etc.) when you reuse the material.*
