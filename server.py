@@ -1192,6 +1192,42 @@ async def health(request: Request) -> JSONResponse:
     })
 
 
+# --------------------------------------------------------------------------
+# OAuth discovery endpoints
+#
+# This server has NO authentication. Claude's custom-connector dialog probes
+# these standard addresses to work out the sign-in method. If they fall through
+# to a default HTML/text error page, Claude concludes the server has a broken
+# sign-in setup and shows "Couldn't detect the sign-in method. Change this if
+# the server uses an API key." Returning a clean JSON 404 tells Claude there is
+# simply no sign-in service here, so the connector can be set to "No sign-in".
+# --------------------------------------------------------------------------
+
+_OAUTH_DISCOVERY_PATHS = [
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/mcp",
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/oauth-authorization-server/mcp",
+    "/.well-known/openid-configuration",
+    "/.well-known/openid-configuration/mcp",
+    "/.well-known/mcp-server",
+    "/register",
+]
+
+
+async def _oauth_not_found(request: Request) -> JSONResponse:
+    return JSONResponse(
+        {"error": "not_found",
+         "error_description": "This MCP server does not use OAuth; it requires no authentication."},
+        status_code=404,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+for _path in _OAUTH_DISCOVERY_PATHS:
+    mcp.custom_route(_path, methods=["GET", "POST"])(_oauth_not_found)
+
+
 @mcp.custom_route("/", methods=["GET"])
 async def root(request: Request) -> JSONResponse:
     return JSONResponse({
