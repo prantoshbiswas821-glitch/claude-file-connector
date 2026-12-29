@@ -85,6 +85,14 @@ You should see JSON like `{"status":"ok", …}`.
 4. Click **Add**. If asked about authentication, choose **No authentication**
    (this connector is designed to be used without an API key; anyone with the
    URL could use it, so keep the URL private and pick a non-obvious service name).
+
+   > The server answers the standard OAuth discovery paths
+   > (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`,
+   > `/.well-known/openid-configuration`, `/register`) with a JSON `404` that
+   > says no authentication is required. That is what lets Claude's connector
+   > dialog show **No sign-in** instead of *"Couldn't detect the sign-in
+   > method. Change this if the server uses an API key."* Don't remove those
+   > routes.
 5. Start a chat, make sure the connector is enabled, and try:
    *"Use download_file to download https://en.wikipedia.org/wiki/Artificial_intelligence and summarise the history section."*
 
@@ -114,6 +122,7 @@ Render URL above is all you need, no API keys anywhere.
 - **Binary files** (audio, `.zip`, archives) are reported but not parsed — ask Claude to fetch the source page instead. (Images and video are handled by the dedicated media tools.)
 - **Video page links (YouTube etc.)** — paste the direct `.mp4`/`.webm` file URL instead; page scraping is against those sites' terms.
 - **Image returns text but no picture?** — make sure you're using a vision-capable Claude model/chat (all current Sonnet models are); the image is delivered as MCP image content.
+- **"Couldn't detect the sign-in method"** — Claude probes `/.well-known/oauth-*` to work out how to sign in. This server has no auth and answers those paths with a JSON `404`; make sure the deployed build is current (`git log` on Render, or check the Live logs for the latest commit). If the dialog still can't detect it, pick **No sign-in** manually and continue.
 - **Connector shows as disconnected in Claude** — open your Render URL `/health`; if it responds, re-add the connector with the exact `https://….onrender.com/mcp` URL (no trailing spaces, HTTPS required).
 - **First message is slow** — free-tier wake-up; subsequent calls are fast.
 - **Licence shows `unknown_license`** — the excerpt is for review only. If the content is genuinely open (e.g. a university PDF with a CC notice), the detector looks for CC/public-domain/MIT/Apache/BSD/GPL wording in the page or document.
