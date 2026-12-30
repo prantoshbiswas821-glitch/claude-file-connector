@@ -15,8 +15,24 @@ services:
         value: 3.12.0
       - key: MAX_DOWNLOAD_MB
         value: "15"
+      # --- Lean defaults ----------------------------------------------------
+      # The tools return a short excerpt / a few small frames by default so a
+      # conversation stays cheap. Claude can still ask for more by passing a
+      # larger max_chars, max_results_per_source, frame_count or max_dimension.
       - key: DEFAULT_MAX_CHARS
-        value: "30000"
+        value: "12000"
+      - key: WEB_PAGE_MAX_CHARS
+        value: "10000"
+      - key: OPEN_SOURCE_MAX_CHARS
+        value: "2000"
+      - key: DEFAULT_RESULTS_PER_SOURCE
+        value: "3"
+      - key: DEFAULT_IMAGE_DIMENSION
+        value: "1024"
+      - key: DEFAULT_FRAME_COUNT
+        value: "3"
+      - key: DEFAULT_FRAME_DIMENSION
+        value: "768"
       - key: MAX_VIDEO_MB
         value: "50"
       # --- Reliability -------------------------------------------------------
