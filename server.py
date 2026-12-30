@@ -683,10 +683,76 @@ def _extract_text(data: bytes, content_type: str, url: str) -> tuple[str, str, s
     if ext in (".csv", ".tsv") or "text/csv" in ct or "text/tab-separated" in ct:
         return _extract_csv(data), "", "csv"
 
+    # --- Jupyter notebooks (.ipynb is a JSON container) ---------------------
+    if ext == ".ipynb":
+        try:
+            notebook = json.loads(data.decode("utf-8-sig", errors="ignore"))
+            cells = []
+            for cell in notebook.get("cells", []) or []:
+                source = cell.get("source", [])
+                text = "".join(source) if isinstance(source, list) else str(source)
+                if not text.strip():
+                    continue
+                if cell.get("cell_type") == "code":
+                    cells.append(f"[code]\n{text}")
+                else:
+                    cells.append(text)
+            return _clean("\n\n".join(cells)), "", "jupyter-notebook"
+        except Exception as exc:
+            return "", "", f"notebook-extraction-failed ({exc})"
+
+    # --- JSON Lines --------------------------------------------------------
+    if ext in (".jsonl", ".ndjson"):
+        lines = []
+        for line in data.decode("utf-8-sig", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                lines.append(json.dumps(obj, ensure_ascii=False))
+            except Exception:
+                lines.append(line)
+        return _clean("\n".join(lines)), "", "jsonl"
+
+    # --- LaTeX -------------------------------------------------------------
+    if ext in (".tex", ".latex") or "latex" in ct.split(";")[0]:
+        raw = data.decode("utf-8-sig", errors="ignore")
+        raw = re.sub(r"(?m)%.*$", "", raw)                     # drop comments
+        raw = re.sub(r"\\begin\{(figure|table|tabular|equation|align)\*?\}.*?"
+                     r"\\end\{\1\*?\}", " ", raw, flags=re.S)  # drop float bodies
+        raw = re.sub(r"\\(?:label|ref|cite|usepackage|documentclass|"
+                     r"bibliography|bibliographystyle|newcommand|renewcommand)\s*"
+                     r"(?:\[[^\]]*\])?\{[^}]*\}", " ", raw)
+        raw = re.sub(r"\\[a-zA-Z]+\s*", " ", raw)              # remaining commands
+        raw = raw.replace("{", " ").replace("}", " ").replace("$", " ")
+        raw = re.sub(r"&[a-zA-Z]+;", " ", raw)                 # &nbsp; style entities
+        raw = re.sub(r"\\[|~]", " ", raw)
+        raw = re.sub(r"[ \t]{2,}", " ", raw)
+        return _clean(raw), "", "latex"
+
+    # --- RTF ---------------------------------------------------------------
+    if ext == ".rtf" or "rtf" in ct.split(";")[0]:
+        raw = data.decode("utf-8-sig", errors="ignore")
+        title = ""
+        # RTF titles appear as {\title My Paper} or {\title{My Paper}}.
+        m = re.search(r"\{\\title\s*\{?([^{}]*?)\}?\}", raw)
+        if m:
+            title = m.group(1).strip()
+        # Drop the control words we care about, keep the readable text.
+        raw = re.sub(r"\\'([0-9a-fA-F]{2})", "", raw)
+        raw = re.sub(r"\\par[d]?\b", "\n", raw)
+        raw = re.sub(r"\\(?:line|tab)\b", "\n", raw)
+        raw = re.sub(r"\\[a-zA-Z]+-?\d*\s?", "", raw)
+        raw = raw.replace("{", "").replace("}", "")
+        raw = re.sub(r"\n{3,}", "\n\n", raw)
+        return _clean(raw), title, "rtf"
+
     # --- Plain text-ish formats ---------------------------------------------
     if ct.startswith("text/") or ext in (
         ".txt", ".md", ".markdown", ".json", ".xml", ".log",
         ".py", ".js", ".ts", ".html", ".htm", ".ini", ".yaml", ".yml",
+        ".ipynb", ".jsonl", ".ndjson", ".tex", ".latex", ".rtf",
     ):
         return _clean(data.decode("utf-8-sig", errors="ignore")), "", "plain-text"
 

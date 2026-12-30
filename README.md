@@ -3,7 +3,8 @@
 A **free remote MCP connector** for **claude.ai** (all Claude models, including Sonnet)
 that lets Claude **download files from websites and read them inside the chat** —
 web pages (cleaned to just the article), PDFs, text/Markdown/CSV/JSON files,
-EPUB books, Word/Excel/PowerPoint documents, **images Claude can see**,
+EPUB books, Word/Excel/PowerPoint documents, RTF/LaTeX papers, Jupyter notebooks,
+**images Claude can see**,
 **videos analysed frame-by-frame** (with subtitles when present), and
 **audio/video transcribed to text**.
 

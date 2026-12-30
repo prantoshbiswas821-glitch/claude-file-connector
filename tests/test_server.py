@@ -236,6 +236,58 @@ class TestExtractors(unittest.TestCase):
         _text, _title, extractor = S._extract_text(b"\x00\x01\x02", "application/octet-stream", "https://example.com/f.bin")
         self.assertEqual(extractor, "unsupported-binary")
 
+    def test_jupyter_notebook(self):
+        nb = json.dumps({
+            "cells": [
+                {"cell_type": "markdown", "source": ["# Title\n", "Some prose."]},
+                {"cell_type": "code", "source": ["import pandas as pd\n", "df.head()"]},
+            ],
+            "metadata": {}, "nbformat": 4,
+        }).encode()
+        text, _title, extractor = S._extract_text(nb, "application/json", "https://example.com/n.ipynb")
+        self.assertEqual(extractor, "jupyter-notebook")
+        self.assertIn("Some prose.", text)
+        self.assertIn("[code]", text)
+        self.assertIn("import pandas", text)
+
+    def test_jsonl(self):
+        body = b'{"a": 1}\n{"b": 2}\n'
+        text, _title, extractor = S._extract_text(body, "application/x-ndjson", "https://example.com/d.jsonl")
+        self.assertEqual(extractor, "jsonl")
+        self.assertIn('"a": 1', text)
+        self.assertIn('"b": 2', text)
+
+    def test_jsonl_keeps_bad_lines(self):
+        body = b'{"a": 1}\nnot json at all\n'
+        text, _title, extractor = S._extract_text(body, "", "https://example.com/d.jsonl")
+        self.assertEqual(extractor, "jsonl")
+        self.assertIn("not json at all", text)
+
+    def test_latex(self):
+        body = rb"""\documentclass{article}
+% this is a comment
+\begin{document}
+\section{Introduction}
+This paper studies \emph{quantum} things.
+\begin{equation}\alpha + \beta = \gamma\end{equation}
+\end{document}"""
+        text, _title, extractor = S._extract_text(body, "", "https://example.com/p.tex")
+        self.assertEqual(extractor, "latex")
+        self.assertIn("Introduction", text)
+        self.assertIn("quantum", text)
+        # Commands and comments must be gone.
+        self.assertNotIn("documentclass", text)
+        self.assertNotIn("this is a comment", text)
+
+    def test_rtf(self):
+        body = rb"{\rtf1\ansi{\title My Paper}\par Hello from RTF.\par Second line.}"
+        text, title, extractor = S._extract_text(body, "", "https://example.com/d.rtf")
+        self.assertEqual(extractor, "rtf")
+        self.assertIn("Hello from RTF.", text)
+        self.assertIn("Second line.", text)
+        self.assertEqual(title, "My Paper")
+        self.assertNotIn("rtf1", text)
+
 
 class TestToolSurface(unittest.TestCase):
     """The tool list Claude sees must stay stable and documented."""
