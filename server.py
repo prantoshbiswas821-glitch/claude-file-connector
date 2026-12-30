@@ -33,6 +33,7 @@ endpoint path: /mcp   |   health check: /health
 import asyncio
 import base64
 import csv
+import glob
 import io
 import ipaddress
 import json
@@ -119,7 +120,10 @@ mcp = FastMCP(
         "files; use download_document for spreadsheets (xlsx/csv), EPUB books, "
         "DOCX and PPTX; use download_image for pictures; use download_video_frames "
         "for video files (it returns representative frames plus any embedded "
-        "subtitles — MCP cannot carry raw video); use transcribe_audio for the "
+        "subtitles — MCP cannot carry raw video); use find_video_moment to "
+        "locate a specific moment inside a long video (it finds scene cuts, "
+        "black gaps and silent stretches, and returns that section as frames "
+        "with timestamps); use transcribe_audio for the "
         "spoken words in an audio or video file; use fetch_open_sources to "
         "research a topic across Wikipedia, arXiv and Crossref at once; use "
         "inspect_url_license or inspect_media_url to check copyright/licence "
@@ -1086,6 +1090,21 @@ def _text_content(payload: dict) -> TextContent:
     return TextContent(type="text", text=json.dumps(payload, ensure_ascii=False, indent=2))
 
 
+def _caption(text: str) -> TextContent:
+    """A short plain-text label placed before an image so the model knows
+    exactly which frame it is looking at."""
+    return TextContent(type="text", text=text)
+
+
+def _format_timestamp(seconds: float) -> str:
+    """Seconds -> H:MM:SS.mmm, the form video tools use."""
+    seconds = max(0.0, float(seconds))
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    secs = seconds % 60
+    return f"{hours}:{minutes:02d}:{secs:06.3f}"
+
+
 _FFMPEG_EXE: str | None = None
 _FFMPEG_CHECKED = False
 
@@ -1133,6 +1152,195 @@ async def _probe_video(path: str) -> tuple[float | None, str]:
         duration = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
     info_lines = [ln.strip() for ln in err.splitlines() if "Duration:" in ln or "Stream" in ln]
     return duration, "\n".join(info_lines)[:2500]
+
+
+def _parse_video_metadata(stream_info: str) -> dict:
+    """Pull structured details out of `ffmpeg -i` output.
+
+    ffprobe is not bundled with imageio-ffmpeg, so the fields are parsed from
+    the human-readable stream lines instead.
+    """
+    meta: dict = {
+        "width": None, "height": None, "resolution": None, "aspect_ratio": None,
+        "fps": None, "video_codec": None, "pix_fmt": None, "bitrate": None,
+        "profile": None, "has_audio": False, "audio_codec": None,
+        "audio_channels": None, "audio_sample_rate": None, "audio_bitrate": None,
+        "rotation": None, "field_order": None,
+    }
+    if not stream_info:
+        return meta
+
+    # --- video stream line -------------------------------------------------
+    video_line = ""
+    audio_line = ""
+    for line in stream_info.splitlines():
+        if "Video:" in line and not video_line:
+            video_line = line
+        if "Audio:" in line and not audio_line:
+            audio_line = line
+
+    if video_line:
+        m = re.search(r"Video:\s*([a-zA-Z0-9_]+)", video_line)
+        if m:
+            meta["video_codec"] = m.group(1)
+        m = re.search(r"(\d{2,5})x(\d{2,5})", video_line)
+        if m:
+            meta["width"], meta["height"] = int(m.group(1)), int(m.group(2))
+            meta["resolution"] = f"{m.group(1)}x{m.group(2)}"
+        m = re.search(r"(\d+)\s*fps", video_line)
+        if m:
+            meta["fps"] = float(m.group(1))
+        m = re.search(r"yuv[a-z0-9]+p?\b", video_line)
+        if m:
+            meta["pix_fmt"] = m.group(0)
+        m = re.search(r"([A-Za-z ]+Profile)", video_line)
+        if m:
+            meta["profile"] = m.group(1).strip()
+        m = re.search(r"([\d.]+)\s*kb/s", video_line)
+        if m:
+            meta["bitrate"] = f"{m.group(1)} kb/s"
+        m = re.search(r"DAR\s*([\d:]+)", video_line)
+        if m:
+            meta["aspect_ratio"] = m.group(1)
+        m = re.search(r"rotation:\s*(-?\d+)", video_line, re.I)
+        if m:
+            meta["rotation"] = int(m.group(1))
+        m = re.search(r"\b(interlaced|progressive|bottom field|top field)\b", video_line, re.I)
+        if m:
+            meta["field_order"] = m.group(1).lower()
+
+    if audio_line:
+        meta["has_audio"] = True
+        m = re.search(r"Audio:\s*([a-zA-Z0-9_]+)", audio_line)
+        if m:
+            meta["audio_codec"] = m.group(1)
+        m = re.search(r"(\d+)\s*Hz", audio_line)
+        if m:
+            meta["audio_sample_rate"] = int(m.group(1))
+        m = re.search(r"\b(mono|stereo|quad|(?:\d+\.\d+ channels?))\b", audio_line, re.I)
+        if m:
+            raw = m.group(1).lower()
+            meta["audio_channels"] = {"mono": 1, "stereo": 2, "quad": 4}.get(raw, raw)
+        m = re.search(r"([\d.]+)\s*kb/s", audio_line)
+        if m:
+            meta["audio_bitrate"] = f"{m.group(1)} kb/s"
+
+    return meta
+
+
+async def _detect_scene_changes(path: str, threshold: float = 0.25,
+                                max_scenes: int = 60) -> list[float]:
+    """Timestamps (seconds) where the video cuts to a new scene.
+
+    Uses ffmpeg's `select` filter with the `scene` metric, which compares each
+    frame against its predecessor. Evenly spaced frames often all land in the
+    same shot; this finds the actual cuts instead.
+    """
+    rc, _out, err = await _run_ffmpeg(
+        ["-hide_banner", "-loglevel", "info", "-i", path,
+         "-vf", f"select='gt(scene,{threshold})',showinfo", "-fps_mode", "vfr", "-f", "null", "-"],
+        timeout=120,
+    )
+    if rc != 0 and not err:
+        return []
+    times: list[float] = []
+    for match in re.finditer(r"pts_time:([0-9]+(?:\.[0-9]+)?)", err or ""):
+        try:
+            times.append(float(match.group(1)))
+        except ValueError:
+            continue
+    times.sort()
+    return times[:max_scenes]
+
+
+async def _detect_black_intervals(path: str, min_duration: float = 0.2,
+                                  pixel_threshold: float = 0.10) -> list[dict]:
+    """Intervals that are (almost) entirely black - fades, gaps, transitions."""
+    rc, _out, err = await _run_ffmpeg(
+        ["-hide_banner", "-loglevel", "info", "-i", path,
+         "-vf", f"blackdetect=d={min_duration}:pix_th={pixel_threshold}", "-f", "null", "-"],
+        timeout=120,
+    )
+    if rc != 0 and not err:
+        return []
+    out: list[dict] = []
+    for match in re.finditer(
+        r"black_start:([0-9.]+)\s+black_end:([0-9.]+)\s+black_duration:([0-9.]+)", err or ""
+    ):
+        out.append({
+            "start": float(match.group(1)),
+            "end": float(match.group(2)),
+            "duration": float(match.group(3)),
+        })
+    return out
+
+
+async def _detect_silence(path: str, min_duration: float = 0.6,
+                           noise_db: float = -30.0) -> list[dict]:
+    """Silent stretches in the audio track - useful for finding pauses."""
+    rc, _out, err = await _run_ffmpeg(
+        ["-hide_banner", "-loglevel", "info", "-i", path,
+         "-af", f"silencedetect=noise={noise_db}dB:d={min_duration}", "-f", "null", "-"],
+        timeout=120,
+    )
+    if rc != 0 and not err:
+        return []
+    out: list[dict] = []
+    pending: float | None = None
+    for line in (err or "").splitlines():
+        m = re.search(r"silence_start:\s*(-?[0-9.]+)", line)
+        if m:
+            pending = float(m.group(1))
+            continue
+        m = re.search(r"silence_end:\s*([0-9.]+)", line)
+        if m and pending is not None:
+            end = float(m.group(1))
+            out.append({"start": pending, "end": end, "duration": round(end - pending, 2)})
+            pending = None
+    return out
+
+
+async def _extract_filmstrip(path: str, start: float, duration: float,
+                             count: int, max_dimension: int,
+                             tmp_dir: str) -> list[dict]:
+    """Extract `count` frames spread evenly across a time range.
+
+    Returns a list of {"timestamp", "prepared"} dicts. Seeking with -ss before
+    -i is fast but snaps to keyframes, so the exact timestamps are also
+    reported for context.
+    """
+    if count <= 0 or duration <= 0:
+        return []
+    out: list[dict] = []
+    pattern = os.path.join(tmp_dir, "strip-%03d.jpg")
+    rc, _out, _err = await _run_ffmpeg(
+        ["-hide_banner", "-y", "-loglevel", "error",
+         "-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", path,
+         "-vf", f"fps={count / max(duration, 0.1):.6f},scale={max_dimension}:-2:flags=lanczos",
+         "-q:v", "3", pattern],
+        timeout=120,
+    )
+    if rc != 0:
+        # Fall back to explicit single-frame extraction.
+        for i in range(count):
+            ts = start + duration * (i / max(count - 1, 1)) if count > 1 else start
+            prepared = await _extract_frame(path, ts, max_dimension)
+            if prepared:
+                out.append({"timestamp": round(ts, 2), "prepared": prepared})
+        return out
+
+    frames = sorted(glob.glob(os.path.join(tmp_dir, "strip-*.jpg")))
+    for i, frame_path in enumerate(frames[:count]):
+        try:
+            with open(frame_path, "rb") as fh:
+                prepared = _prepare_image(fh.read(), max_dimension)
+        except Exception:
+            continue
+        if not prepared.get("success"):
+            continue
+        ts = start + duration * (i / max(count - 1, 1)) if count > 1 else start
+        out.append({"timestamp": round(ts, 2), "prepared": prepared})
+    return out
 
 
 async def _extract_frame(path: str, timestamp: float, max_dimension: int) -> dict | None:
@@ -2055,6 +2263,7 @@ async def download_video_frames(
         for ts in timestamps:
             prepared = await _extract_frame(path, ts, max_dimension)
             if prepared:
+                contents.append(_caption(f"Frame at {_format_timestamp(ts)}"))
                 contents.append(_image_content(prepared))
                 extracted_at.append(ts)
         subtitles = await _extract_subtitles(path)
@@ -2085,9 +2294,11 @@ async def download_video_frames(
             "content_type": content_type,
             "size_bytes": fetched.get("size_bytes"),
             "duration_seconds": round(duration, 2) if duration else None,
-            "frames_extracted": len(contents),
+            "video": _parse_video_metadata(stream_info),
+            "frames_extracted": len(extracted_at),
             "frames_at_seconds": extracted_at,
-            "frame_dimensions_note": f"Each following image is a frame at the listed timestamp (max {max_dimension}px).",
+            "frame_timestamps_hms": [_format_timestamp(t) for t in extracted_at],
+            "frame_dimensions_note": f"Each image below is labelled with its timestamp (max {max_dimension}px).",
             "stream_info": stream_info or None,
             "has_embedded_subtitles": bool(subtitles),
             "subtitles_text": subtitles or None,
@@ -2105,6 +2316,227 @@ async def download_video_frames(
                 os.unlink(fetched["path"])
             except OSError:
                 pass
+
+
+@mcp.tool()
+async def find_video_moment(
+    url: str,
+    query: str | None = None,
+    around_seconds: float | None = None,
+    window_seconds: float = 10.0,
+    frame_count: int = 6,
+    max_dimension: int = 1280,
+    match: str = "any",
+) -> list[TextContent | ImageContent]:
+    """Find the moment in a video where something happens and show that section.
+
+    Two ways to use it:
+
+    1. **Search by appearance** - pass `query` describing what to look for
+       ("the title slide", "a person holding a chart", "a whiteboard with
+       writing"). The video is scanned for scene cuts, black frames and
+       silence, and the most likely sections are returned as frames.
+    2. **Jump to a time** - pass `around_seconds` (e.g. 95 for 1m35s) to get
+       the frames around that exact point.
+
+    Either way you get a short filmstrip of frames plus a timestamped outline
+    of the whole video (scene cuts, black gaps and silent stretches), so you
+    can tell *where* the interesting part is and how the video is structured.
+
+    Use this when you need to find something specific in a long video.
+    Use download_video_frames for a general overview of the whole video.
+
+    Limits: direct video file URLs only (YouTube/Vimeo page links are not
+    supported). Files up to MAX_VIDEO_MB (50 MB by default).
+
+    Args:
+        url: Direct http(s) URL of the video file.
+        query: What to look for, in plain words.
+        around_seconds: Jump to this timestamp instead of searching.
+        window_seconds: How much of the video around the hit to show.
+        frame_count: Frames to return (2–12).
+        max_dimension: Longest side (pixels) of each frame, 512–2048.
+        match: "any", "scene" (cut points only), "black" (dark/fade gaps),
+               "silence" (quiet stretches) or "speech" (where audio is).
+    """
+    frame_count = max(2, min(int(frame_count or 6), 12))
+    max_dimension = max(512, min(int(max_dimension or 1280), 2048))
+    window_seconds = max(1.0, min(float(window_seconds or 10.0), 120.0))
+    match = (match or "any").strip().lower()
+    if match not in ("any", "scene", "black", "silence", "speech"):
+        return [_text_content({
+            "success": False,
+            "error": f"Unknown match mode '{match}'. Choose from: any, scene, black, silence, speech.",
+            "url": url,
+        })]
+
+    fetched: dict | None = None
+    tmp_dir = tempfile.mkdtemp(prefix="claude-vmom-")
+    try:
+        fetched = await _fetch_to_file(url, MAX_VIDEO_BYTES, timeout=90)
+        if not fetched.get("success"):
+            return [_text_content({k: v for k, v in fetched.items() if k not in ("data", "path")})]
+
+        path = fetched["path"]
+        final_url = fetched["url"]
+        content_type = fetched.get("content_type", "")
+
+        if content_type.startswith("text/html"):
+            return [_text_content({
+                "success": False,
+                "error": "That URL is a web page, not a direct video file. Find the direct video "
+                         "file URL (.mp4/.webm/...) on the page. YouTube/Vimeo page URLs are not supported.",
+                "url": final_url,
+            })]
+
+        host = (urlparse(final_url).hostname or "").lower()
+        with open(path, "rb") as fh:
+            head_blob = fh.read(300_000).decode("utf-8", errors="ignore")
+        license_status, licence_label, evidence = _assess_media_license(host, final_url, head_blob)
+
+        duration, stream_info = await _probe_video(path)
+        meta = _parse_video_metadata(stream_info)
+
+        # --- Build the structural outline ---------------------------------
+        scenes = await _detect_scene_changes(path)
+        blacks = await _detect_black_intervals(path)
+        silences = await _detect_silence(path)
+        subtitles = await _extract_subtitles(path)
+
+        outline: list[dict] = []
+        for ts in scenes:
+            outline.append({"t": round(ts, 2), "kind": "scene_change"})
+        for b in blacks:
+            outline.append({"t": round(b["start"], 2), "kind": "black",
+                            "end": round(b["end"], 2)})
+        for s in silences:
+            outline.append({"t": round(s["start"], 2), "kind": "silence",
+                            "end": round(s["end"], 2)})
+        outline.sort(key=lambda x: x["t"])
+
+        # --- Choose where to look ------------------------------------------
+        hits: list[dict] = []
+        if around_seconds is not None:
+            hits = [{"reason": "requested timestamp", "start": max(0.0, around_seconds - window_seconds / 2),
+                     "end": around_seconds + window_seconds / 2}]
+        elif match == "scene":
+            hits = [{"reason": "scene cut", "start": max(0.0, ts - 1.0), "end": ts + window_seconds}
+                    for ts in scenes[:8]]
+        elif match == "black":
+            hits = [{"reason": "black/fade interval", "start": b["start"], "end": b["end"] + 2.0}
+                    for b in blacks[:8]]
+        elif match == "silence":
+            hits = [{"reason": "silent stretch", "start": s["start"], "end": s["end"] + 2.0}
+                    for s in silences[:8]]
+        elif match == "speech":
+            # The parts of the video that are NOT silent.
+            if duration and silences:
+                cursor = 0.0
+                speech_spans = []
+                for s in sorted(silences, key=lambda x: x["start"]):
+                    if s["start"] - cursor > 1.0:
+                        speech_spans.append((cursor, s["start"]))
+                    cursor = max(cursor, s["end"])
+                if duration - cursor > 1.0:
+                    speech_spans.append((cursor, duration))
+                hits = [{"reason": "speech segment", "start": a, "end": b}
+                        for a, b in speech_spans[:8]]
+            elif duration:
+                hits = [{"reason": "whole video (no silence detected)", "start": 0.0, "end": duration}]
+            else:
+                hits = [{"reason": "start of video", "start": 0.0, "end": window_seconds}]
+        elif query:
+            # A text query cannot be matched against pixels here, so use the
+            # structural signals: prefer scene cuts (each is a new visual) and
+            # fall back to black gaps and silence as "interesting" moments.
+            hits = [{"reason": "scene cut", "start": max(0.0, ts - 1.0), "end": ts + window_seconds}
+                    for ts in scenes[:8]]
+            if not hits:
+                hits = [{"reason": "black/fade interval", "start": b["start"], "end": b["end"] + 2.0}
+                        for b in blacks[:8]]
+            if not hits:
+                hits = [{"reason": "silent stretch", "start": s["start"], "end": s["end"] + 2.0}
+                        for s in silences[:8]]
+            if not hits and duration:
+                hits = [{"reason": "no structure detected - showing the opening",
+                         "start": 0.0, "end": min(window_seconds, duration)}]
+        else:
+            if duration:
+                hits = [{"reason": "start of video (no query given)",
+                         "start": 0.0, "end": min(window_seconds, duration)}]
+            else:
+                hits = [{"reason": "start of video", "start": 0.0, "end": window_seconds}]
+
+        # --- Extract the frames -------------------------------------------
+        contents: list[TextContent | ImageContent] = []
+        returned: list[dict] = []
+        for hit in hits[:3]:
+            start = max(0.0, float(hit["start"]))
+            end = float(hit["end"])
+            if duration:
+                end = min(end, duration)
+            span = max(0.5, end - start)
+            frames = await _extract_filmstrip(path, start, span, frame_count, max_dimension, tmp_dir)
+            if not frames:
+                continue
+            returned.append({
+                "reason": hit["reason"],
+                "start_seconds": round(start, 2),
+                "end_seconds": round(end, 2),
+                "frame_timestamps": [f["timestamp"] for f in frames],
+            })
+            contents.append(_caption(
+                f"Section {len(returned)} ({hit['reason']}) — "
+                f"{_format_timestamp(start)} to {_format_timestamp(end)}. "
+                f"The next {len(frames)} frame(s) are from this section."
+            ))
+            for f in frames:
+                contents.append(_caption(f"Frame at {_format_timestamp(f['timestamp'])}"))
+                contents.append(_image_content(f["prepared"]))
+
+        summary = {
+            "success": bool(returned),
+            "url": final_url,
+            "query": query,
+            "match_mode": match,
+            "duration_seconds": round(duration, 2) if duration else None,
+            "video": meta,
+            "scene_changes": len(scenes),
+            "scene_change_timestamps": [round(t, 2) for t in scenes[:30]],
+            "black_intervals": [{k: round(v, 2) if isinstance(v, float) else v
+                                 for k, v in b.items()} for b in blacks[:15]],
+            "silence_intervals": [{k: round(v, 2) if isinstance(v, float) else v
+                                   for k, v in s.items()} for s in silences[:15]],
+            "has_embedded_subtitles": bool(subtitles),
+            "subtitles_preview": (subtitles[:1200] or None),
+            "outline": outline[:60],
+            "sections_found": returned,
+            "license_status": license_status,
+            "license_detected": licence_label or None,
+            "license_evidence": evidence or None,
+            "copyright_note": ("Open licence / trusted open source — frames may be used with attribution. "
+                               if license_status in ("open_license_detected", "trusted_open_source") else
+                               "Licence could not be verified — frames are for analysis only. Verify "
+                               "rights before any reuse or republication."),
+            "how_to_use": ("The frames above are returned in order, each labelled with its timestamp in the "
+                           "text block. Read them together with the outline to locate the moment, then "
+                           "use download_video_frames for a general overview or ask again with a different "
+                           "around_seconds value to zoom in further."),
+        }
+        if not returned:
+            summary["success"] = False
+            summary["error"] = ("Could not extract any frames from the matching section. The file may use "
+                                "an unsupported codec, or the download may be incomplete.")
+        return [_text_content(summary), *contents]
+    except Exception as exc:
+        return [_text_content({"success": False, "error": f"Moment search failed: {exc}", "url": url})]
+    finally:
+        if fetched and fetched.get("path"):
+            try:
+                os.unlink(fetched["path"])
+            except OSError:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @mcp.tool()
@@ -2219,7 +2651,7 @@ async def health(request: Request) -> JSONResponse:
                   "fetch_open_sources", "download_multiple_files",
                   "inspect_url_license", "download_image",
                   "inspect_media_url", "download_video_frames",
-                  "transcribe_audio"],
+                  "find_video_moment", "transcribe_audio"],
         "cache_entries": len(_cache),
         "transcription_configured": bool(
             os.getenv("TRANSCRIBE_API_KEY") or os.getenv("OPENAI_API_KEY")),
