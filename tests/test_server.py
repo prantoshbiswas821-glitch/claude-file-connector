@@ -394,6 +394,32 @@ class TestArticleExtraction(unittest.TestCase):
         parsed = S._extract_article(b"<html><body></body></html>", "https://example.com/x")
         self.assertEqual(parsed["article_text"], "")
 
+    def test_legitimate_containers_are_not_stripped(self):
+        """Class names containing junk-ish words must not lose real content."""
+        for cls in ("header-content", "main-content", "post-header", "reader-content",
+                    "entry-content", "story-body", "post-content", "article-body"):
+            html = ('<div class="%s"><p>Real article body</p></div>' % cls).encode()
+            text = S._extract_article(html, "https://example.com/p")["article_text"]
+            self.assertIn("Real article body", text, cls)
+
+    def test_boilerplate_is_removed(self):
+        junk_cases = [
+            ('<div class="cookie-banner"><p>Accept cookies</p></div>', "Accept cookies"),
+            ('<aside class="related-posts"><p>RELATED</p></aside>', "RELATED"),
+            ('<div class="newsletter-signup"><p>SUBSCRIBE</p></div>', "SUBSCRIBE"),
+            ('<div class="social-share"><p>SHARE</p></div>', "SHARE"),
+            ('<nav class="site-nav"><p>MENU</p></nav>', "MENU"),
+            ('<div class="ad-banner"><p>BUY</p></div>', "BUY"),
+            ('<div class="advertisement"><p>ADVERT</p></div>', "ADVERT"),
+            ('<footer class="site-footer"><p>COPYRIGHT</p></footer>', "COPYRIGHT"),
+            ('<div id="comments"><p>COMMENT</p></div>', "COMMENT"),
+        ]
+        for markup, marker in junk_cases:
+            html = (markup + "<article><p>KEEP</p></article>").encode()
+            text = S._extract_article(html, "https://example.com/p")["article_text"]
+            self.assertIn("KEEP", text, marker)
+            self.assertNotIn(marker, text, marker)
+
 
 class TestCaching(unittest.TestCase):
     def setUp(self):
