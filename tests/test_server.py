@@ -313,7 +313,7 @@ class TestToolSurface(unittest.TestCase):
 
         names = asyncio.run(_list())
         for expected in ("read_web_page", "fetch_open_sources", "download_document",
-                         "transcribe_audio"):
+                         "transcribe_audio", "find_video_moment"):
             self.assertIn(expected, names)
 
     def test_every_tool_has_a_docstring(self):
@@ -545,6 +545,52 @@ class TestTranscription(unittest.TestCase):
         # A web page should be refused with a helpful message, not a crash.
         if not result.get("success"):
             self.assertIn("error", result)
+
+
+class TestTimestampFormatting(unittest.TestCase):
+    def test_formats_seconds_as_hms(self):
+        self.assertEqual(S._format_timestamp(0), "0:00:00.000")
+        self.assertEqual(S._format_timestamp(5.5), "0:00:05.500")
+        self.assertEqual(S._format_timestamp(95.25), "0:01:35.250")
+        self.assertEqual(S._format_timestamp(3661.5), "1:01:01.500")
+
+    def test_negative_timestamps_are_clamped(self):
+        self.assertEqual(S._format_timestamp(-10), "0:00:00.000")
+
+
+class TestVideoMetadataParsing(unittest.TestCase):
+    """The metadata parser works without ffmpeg, so it is unit-testable."""
+
+    STREAM = (
+        "Duration: 00:02:30.00, start: 0.000000, bitrate: 1200 kb/s\n"
+        "  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709), "
+        "1920x1080 [SAR 1:1 DAR 16:9], 2000 kb/s, 30 fps, 30 tbr, 15360 tbn (default)\n"
+        "  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, "
+        "128 kb/s (default)"
+    )
+
+    def test_parses_video_details(self):
+        meta = S._parse_video_metadata(self.STREAM)
+        self.assertEqual(meta["width"], 1920)
+        self.assertEqual(meta["height"], 1080)
+        self.assertEqual(meta["resolution"], "1920x1080")
+        self.assertEqual(meta["fps"], 30.0)
+        self.assertEqual(meta["video_codec"], "h264")
+        self.assertEqual(meta["pix_fmt"], "yuv420p")
+
+    def test_parses_audio_details(self):
+        meta = S._parse_video_metadata(self.STREAM)
+        self.assertTrue(meta["has_audio"])
+        self.assertEqual(meta["audio_codec"], "aac")
+        self.assertEqual(meta["audio_sample_rate"], 48000)
+        # Channel counts are normalised to a number.
+        self.assertEqual(meta["audio_channels"], 2)
+
+    def test_missing_fields_are_none_not_missing(self):
+        meta = S._parse_video_metadata("Duration: 00:00:10.00\n")
+        self.assertIsNone(meta["width"])
+        self.assertIsNone(meta["fps"])
+        self.assertFalse(meta["has_audio"])
 
 
 class TestNetworkTools(unittest.TestCase):

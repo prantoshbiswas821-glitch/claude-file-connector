@@ -30,11 +30,14 @@ openly-licensed or trusted open sources, pirated/paywalled sources are blocked, 
 | `download_multiple_files(urls, max_chars_per_file)` | Downloads up to 10 URLs in one call (small reading lists). |
 | `download_image(url, max_dimension)` | Downloads an image (JPG/PNG/WebP/GIF/BMP/TIFF) and returns it as a picture Claude can **see**, plus licence metadata. |
 | `inspect_media_url(url)` | HEAD-based check for image/video links: kind, size, licence verdict — before downloading. |
-| `download_video_frames(url, frame_count, max_dimension)` | Downloads a direct video file (MP4/WebM/MOV/MKV/AVI, ≤50 MB) and returns evenly-spaced **frames as images** + duration/stream info + embedded subtitles as text. |
+| `download_video_frames(url, frame_count, max_dimension)` | Downloads a direct video file (MP4/WebM/MOV/MKV/AVI, ≤50 MB) and returns evenly-spaced **frames as images** + full video metadata (resolution, fps, codec, audio) + embedded subtitles as text. |
+| `find_video_moment(url, query, around_seconds, match, …)` | **Finds the moment** in a long video: detects scene cuts, black/fade gaps and silent stretches, then returns that section as timestamped frames plus a structural outline. |
 
 ### Media notes
 - **Images** are auto-oriented (EXIF), resized to ≤1568 px on the longest side, and returned in Claude's vision format. Animated GIFs return their first frame. SVG/HEIC may not decode — for SVG, `download_file` can read the markup.
-- **Video:** MCP has no raw-video type, so Claude receives frames (timestamps listed in the metadata) and any subtitle track. Ask it e.g. *"What's happening in this video?"* or *"Find the frame where the title appears."* Direct file URLs only — YouTube/Vimeo **page** links aren't supported (use the direct .mp4/.webm link from open sources such as Wikimedia Commons or the Internet Archive).
+- **Video:** MCP has no raw-video type, so Claude receives frames (each one labelled with its timestamp) and any subtitle track. Ask it e.g. *"What's happening in this video?"* or *"Find the frame where the title appears."* Direct file URLs only — YouTube/Vimeo **page** links aren't supported (use the direct .mp4/.webm link from open sources such as Wikimedia Commons or the Internet Archive).
+- **Finding a moment:** `find_video_moment` is the tool for long videos. It maps the structure of the video first — **scene cuts** (via ffmpeg's scene-change detection), **black/fade gaps** and **silent stretches** — then returns the interesting section as a short filmstrip of timestamped frames, together with a timestamped outline of the whole video. Match modes: `scene`, `black`, `silence`, `speech` (the parts where someone is talking) or `any`. Pass `around_seconds` to jump straight to a timestamp instead of searching.
+- **Video metadata:** both video tools report resolution, aspect ratio, fps, codec, pixel format, bitrate, and audio codec/channels/sample rate — so Claude can tell 4K from 480p and judge whether the source is good enough to edit.
 - **Audio:** `transcribe_audio` accepts audio *and* video files (the audio track is extracted first with ffmpeg). It needs a speech-to-text key — see [Speech to text](#speech-to-text-optional) below.
 - The same copyright policy applies: open-licence/trusted media is marked safe with attribution; unknown-licence media is shown for **analysis only** with a warning to verify rights before reuse.
 
@@ -56,6 +59,8 @@ Example prompts in Claude after connecting:
 > Use `download_image` to look at https://commons.wikimedia.org/wiki/Special:FilePath/NGC_4414_(NASA-med).jpg?width=512 and describe the galaxy.
 >
 > Use `download_video_frames` on this direct MP4 link and tell me what happens over time: https://…/some-open-video.mp4
+>
+> Use `find_video_moment` on this lecture recording to find where they show the results slide: https://…/lecture.mp4
 >
 > Use `transcribe_audio` on this podcast MP3 and summarise the interview: https://…/episode.mp3
 
@@ -174,13 +179,17 @@ Without a key the tool stays available and explains what is missing, so nothing 
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python tests/test_server.py      # 48 unit tests, no network needed
-.venv/bin/python tests/live_check.py       # 24 checks against a running server
+.venv/bin/python tests/test_server.py      # 60 unit tests, no network needed
+.venv/bin/python tests/test_video.py       # 20 video tests (builds its own test videos)
+.venv/bin/python tests/live_check.py       # 25 checks against a running server
 .venv/bin/python tests/mock_sources.py     # research + speech-to-text against local mocks
 ```
 
 `tests/live_check.py` expects the server to be running on port 8000
 (`python server.py`). The mock test starts its own local servers.
+`tests/test_video.py` synthesises videos with known structure (scene cuts, a
+black gap, a silent stretch) and checks the detection helpers find them —
+`tests/make_videos.py` builds them and can be run on its own.
 
 ## Files
 
@@ -188,7 +197,9 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt
 - `requirements.txt` — Python dependencies (all free/open-source).
 - `render.yaml` — one-click Render Blueprint config.
 - `LICENSE` — MIT, for this connector's own code.
-- `tests/test_server.py` — unit tests (extractors, validation, licence, caching).
+- `tests/test_server.py` — unit tests (extractors, validation, licence, caching, metadata).
+- `tests/test_video.py` — video analysis tests.
+- `tests/make_videos.py` — builds the synthetic test videos.
 - `tests/live_check.py` — end-to-end MCP protocol checks.
 - `tests/mock_sources.py` — mock-server tests for the research and speech-to-text tools.
 

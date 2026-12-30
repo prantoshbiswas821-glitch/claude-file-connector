@@ -72,8 +72,9 @@ def main():
     names = {t["name"] for t in tools}
     expected = {"download_file", "download_document", "read_web_page", "fetch_open_sources",
                 "download_multiple_files", "inspect_url_license", "download_image",
-                "inspect_media_url", "download_video_frames", "transcribe_audio"}
-    passed += check("all 9 tools present", expected <= names, sorted(names))
+                "inspect_media_url", "download_video_frames", "transcribe_audio",
+                "find_video_moment"}
+    passed += check("all 11 tools present", expected <= names, sorted(names))
     failed += 0 if expected <= names else 1
     missing_desc = [t["name"] for t in tools if not (t.get("description") or "").strip()]
     passed += check("every tool has a description", not missing_desc, missing_desc)
@@ -83,7 +84,7 @@ def main():
     status, body = get("/health")
     health = json.loads(body)
     passed += check("GET /health -> 200", status == 200, status)
-    passed += check("health lists all 10 tools", len(health.get("tools", [])) == 10, health.get("tools"))
+    passed += check("health lists all 11 tools", len(health.get("tools", [])) == 11, health.get("tools"))
     failed += 0 if status == 200 else 1
     for path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server",
                  "/.well-known/openid-configuration", "/register"):
@@ -175,6 +176,13 @@ def main():
     ok = (not res.get("success")) and ("web page" in res.get("error", "").lower()
                                        or "TRANSCRIBE_API_KEY" in res.get("error", ""))
     passed += check("transcribe_audio refuses a web page", ok, res.get("error"))
+    failed += 0 if ok else 1
+
+    res = call_tool("find_video_moment", {"url": "https://github.com/prantoshbiswas821-glitch/claude-file-connector",
+                                           "around_seconds": 5})
+    ok = (not res.get("success")) and ("web page" in res.get("error", "").lower()
+                                       or "Download failed" in res.get("error", ""))
+    passed += check("find_video_moment refuses a web page", ok, res.get("error"))
     failed += 0 if ok else 1
 
     print("\n" + "=" * 60)
