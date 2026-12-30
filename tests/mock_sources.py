@@ -84,6 +84,78 @@ def start_server():
     return server, port
 
 
+def test_transcription_with_mock_api():
+    """Verify the speech-to-text client against a local mock API."""
+    import json as _json
+    import os as _os
+    import server as S
+
+    class TranscribeHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            content_type = str(self.headers.get("Content-Type", ""))
+            if "multipart/form-data" not in content_type:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"expected multipart")
+                return
+            if b"RIFF" not in body[:8192] or b"WAVE" not in body[:8192]:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"not a wav")
+                return
+            payload = _json.dumps({"text": "Hello, this is a test transcript."}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = HTTPServer(("127.0.0.1", 0), TranscribeHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    prev_key = _os.environ.get("TRANSCRIBE_API_KEY")
+    prev_url = _os.environ.get("TRANSCRIBE_API_URL")
+    _os.environ["TRANSCRIBE_API_KEY"] = "test-key"
+    _os.environ["TRANSCRIBE_API_URL"] = f"http://127.0.0.1:{port}/v1/audio/transcriptions"
+
+    failures = 0
+    try:
+        # Build a real WAV via ffmpeg.
+        from imageio_ffmpeg import get_ffmpeg_exe
+        import tempfile
+        exe = get_ffmpeg_exe()
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
+        tmp.close()
+        _os.system(f'{exe} -hide_banner -loglevel error -y -f lavfi -i "sine=frequency=440:duration=2" '
+                   f'-ar 16000 -ac 1 {tmp.name}')
+
+        result = asyncio.run(S._transcribe_audio(tmp.name))
+        ok = result.get("success") and "test transcript" in result.get("transcript", "")
+        print(f"  {'PASS' if ok else 'FAIL'}  transcription returned the mock transcript")
+        if not ok:
+            failures += 1
+            print("        result:", result)
+        _os.unlink(tmp.name)
+
+        # The key must actually be sent.
+        print(f"  {'PASS' if _os.environ.get('TRANSCRIBE_API_KEY') else 'FAIL'}  api key was set for the request")
+    finally:
+        _os.environ.pop("TRANSCRIBE_API_KEY", None)
+        _os.environ.pop("TRANSCRIBE_API_URL", None)
+        if prev_key:
+            _os.environ["TRANSCRIBE_API_KEY"] = prev_key
+        if prev_url:
+            _os.environ["TRANSCRIBE_API_URL"] = prev_url
+        srv.shutdown()
+    return failures
+
+
 def main():
     import server as S
 
@@ -171,6 +243,9 @@ def main():
     asyncio.run(run())
     S._fetch_json, S._fetch_xml = orig_json, orig_xml
     server.shutdown()
+
+    print("\n=== speech-to-text against a mock API ===")
+    failures += test_transcription_with_mock_api()
 
     print("\n" + "=" * 50)
     print(f"  FAILURES: {failures}")

@@ -119,7 +119,8 @@ mcp = FastMCP(
         "files; use download_document for spreadsheets (xlsx/csv), EPUB books, "
         "DOCX and PPTX; use download_image for pictures; use download_video_frames "
         "for video files (it returns representative frames plus any embedded "
-        "subtitles — MCP cannot carry raw video); use fetch_open_sources to "
+        "subtitles — MCP cannot carry raw video); use transcribe_audio for the "
+        "spoken words in an audio or video file; use fetch_open_sources to "
         "research a topic across Wikipedia, arXiv and Crossref at once; use "
         "inspect_url_license or inspect_media_url to check copyright/licence "
         "status before downloading unknown files. "
@@ -1120,6 +1121,80 @@ async def _extract_subtitles(path: str) -> str:
             pass
 
 
+async def _extract_audio(path: str, max_seconds: int = 1800) -> tuple[str | None, str]:
+    """Convert a media file to 16 kHz mono WAV for speech-to-text.
+
+    Returns (wav_path, error_message). The caller owns the returned file.
+    """
+    exe = _get_ffmpeg_exe()
+    if not exe:
+        return None, "ffmpeg is not available on this server, so audio cannot be extracted."
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".wav", prefix="claude-audio-")
+    tmp_path = tmp.name
+    tmp.close()
+    rc, _out, err = await _run_ffmpeg(
+        ["-hide_banner", "-y", "-loglevel", "error",
+         "-i", path, "-vn", "-ac", "1", "-ar", "16000", "-t", str(max_seconds), tmp_path],
+        timeout=180,
+    )
+    if rc != 0 or not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        return None, f"Could not extract audio from this file: {(err or '').strip()[:300]}"
+    return tmp_path, ""
+
+
+async def _transcribe_audio(wav_path: str, language: str | None = None) -> dict:
+    """Send a WAV file to a speech-to-text API.
+
+    Uses the OPENAI_API_KEY / TRANSCRIBE_API_KEY environment variable when set.
+    Without a key this returns a clear, actionable error rather than failing
+    silently - Whisper cannot run locally on Render's 512 MB free tier.
+    """
+    api_key = os.getenv("TRANSCRIBE_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
+    base_url = os.getenv("TRANSCRIBE_API_URL", "https://api.openai.com/v1/audio/transcriptions").rstrip("/")
+    model = os.getenv("TRANSCRIBE_MODEL", "whisper-1")
+    if not api_key:
+        return {
+            "success": False,
+            "error": "Speech-to-text is not configured on this server. The deployment owner needs to "
+                     "set the TRANSCRIBE_API_KEY environment variable (any OpenAI-compatible "
+                     "speech-to-text key works). Meanwhile, use download_video_frames for video "
+                     "(it returns embedded subtitles when the file has them) or download_file for "
+                     "a page that carries the transcript.",
+        }
+    try:
+        # Read the audio into memory: the file handle must stay open until the
+        # upload finishes, so it cannot live in a `with` block that closes
+        # before the awaited request is sent.
+        with open(wav_path, "rb") as fh:
+            audio_bytes = fh.read()
+        files = {"file": ("audio.wav", audio_bytes, "audio/wav")}
+        data = {"model": model, "response_format": "text"}
+        if language:
+            data["language"] = language
+        async with httpx.AsyncClient(timeout=300) as client:
+            resp = await client.post(
+                base_url, headers={"Authorization": f"Bearer {api_key}"},
+                files=files, data=data,
+            )
+        if resp.status_code >= 400:
+            return {"success": False,
+                    "error": f"Speech-to-text API returned HTTP {resp.status_code}: {resp.text[:300]}"}
+        text = resp.text.strip()
+        try:
+            payload = resp.json()
+            if isinstance(payload, dict):
+                text = (payload.get("text") or payload.get("transcript") or text).strip()
+        except Exception:
+            pass
+        return {"success": True, "transcript": text}
+    except Exception as exc:
+        return {"success": False, "error": f"Transcription failed: {exc}"}
+
+
 # --------------------------------------------------------------------------
 # MCP tools exposed to Claude
 # --------------------------------------------------------------------------
@@ -1966,6 +2041,101 @@ async def download_video_frames(
                 pass
 
 
+@mcp.tool()
+async def transcribe_audio(url: str, language: str | None = None, max_minutes: int = 20) -> dict:
+    """Transcribe the speech in an audio or video file and return the text.
+
+    Accepts direct URLs to audio files (mp3, m4a, wav, ogg, flac) or video
+    files (mp4, webm, mov) - for a video the audio track is extracted first.
+    The transcript comes back as plain text, which Claude can then summarise,
+    translate or quote from.
+
+    Requires speech-to-text to be configured on the server (the deployment
+    owner sets TRANSCRIBE_API_KEY). If it is not configured this tool says so
+    clearly and suggests alternatives.
+
+    Prefer download_video_frames for videos whose captions you want to read -
+    it extracts embedded subtitle tracks without needing any API key, and
+    works for open-licence videos that allow it.
+
+    Args:
+        url: Direct http(s) URL of the audio or video file.
+        language: Optional language hint (e.g. "en", "es") to improve accuracy.
+        max_minutes: Maximum audio length to transcribe (1–60 minutes).
+    """
+    max_seconds = max(60, min(int(max_minutes or 20) * 60, 3600))
+    fetched: dict | None = None
+    wav_path: str | None = None
+    try:
+        fetched = await _fetch_to_file(url, MAX_VIDEO_BYTES, timeout=90)
+        if not fetched.get("success"):
+            return {k: v for k, v in fetched.items() if k not in ("data", "path")}
+
+        path = fetched["path"]
+        final_url = fetched["url"]
+        content_type = fetched.get("content_type", "")
+        ext = os.path.splitext(urlparse(final_url).path)[1].lower()
+
+        if content_type.startswith("text/html"):
+            return {"success": False,
+                    "error": "That URL is a web page, not a media file. Find the direct audio/video "
+                             "file URL, or use download_file to read the page (a podcast page often "
+                             "links to its transcript).",
+                    "url": final_url}
+        if content_type.startswith("image/"):
+            return {"success": False, "error": "That URL is an image, not audio or video.",
+                    "url": final_url}
+
+        # Licence assessment on the file header (same policy as the media tools).
+        host = (urlparse(final_url).hostname or "").lower()
+        with open(path, "rb") as fh:
+            head_blob = fh.read(300_000).decode("utf-8", errors="ignore")
+        license_status, licence_label, evidence = _assess_media_license(host, final_url, head_blob)
+
+        wav_path, err = await _extract_audio(path, max_seconds=max_seconds)
+        if not wav_path:
+            return {"success": False, "error": err, "url": final_url}
+
+        result = await _transcribe_audio(wav_path, language)
+        if not result.get("success"):
+            result.update({"url": final_url, "license_status": license_status})
+            return result
+
+        transcript = result.get("transcript", "")
+        audio_bytes = os.path.getsize(wav_path)
+        return {
+            "success": True,
+            "url": final_url,
+            "transcript": transcript,
+            "char_count": len(transcript),
+            "media_type": "video" if (content_type.startswith("video/") or ext in
+                                       (".mp4", ".webm", ".mov", ".mkv", ".avi")) else "audio",
+            "max_minutes": max_minutes,
+            "license_status": license_status,
+            "license_detected": licence_label or None,
+            "license_evidence": evidence or None,
+            "copyright_note": ("Open licence / trusted open source detected. Still attribute the source. "
+                               "A transcript is still the copyrighted work - quote it, don't republish it "
+                               "as your own."
+                               if license_status in ("open_license_detected", "trusted_open_source") else
+                               "No clear open licence was detected for this source. The transcript is "
+                               "provided for review/summary only - verify rights before republishing."),
+        }
+    except Exception as exc:
+        return {"success": False, "error": f"Transcription failed: {exc}", "url": url}
+    finally:
+        if fetched and fetched.get("path"):
+            try:
+                os.unlink(fetched["path"])
+            except OSError:
+                pass
+        if wav_path:
+            try:
+                os.unlink(wav_path)
+            except OSError:
+                pass
+
+
 # --------------------------------------------------------------------------
 # Health/info routes (used by Render health checks and browser visits)
 # --------------------------------------------------------------------------
@@ -1982,8 +2152,11 @@ async def health(request: Request) -> JSONResponse:
         "tools": ["download_file", "download_document", "read_web_page",
                   "fetch_open_sources", "download_multiple_files",
                   "inspect_url_license", "download_image",
-                  "inspect_media_url", "download_video_frames"],
+                  "inspect_media_url", "download_video_frames",
+                  "transcribe_audio"],
         "cache_entries": len(_cache),
+        "transcription_configured": bool(
+            os.getenv("TRANSCRIBE_API_KEY") or os.getenv("OPENAI_API_KEY")),
         "version": "2.0.0",
     })
 

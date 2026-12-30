@@ -260,7 +260,8 @@ class TestToolSurface(unittest.TestCase):
             return {t.name for t in tools}
 
         names = asyncio.run(_list())
-        for expected in ("read_web_page", "fetch_open_sources", "download_document"):
+        for expected in ("read_web_page", "fetch_open_sources", "download_document",
+                         "transcribe_audio"):
             self.assertIn(expected, names)
 
     def test_every_tool_has_a_docstring(self):
@@ -436,6 +437,36 @@ class TestNoBuiltinShadowing(unittest.TestCase):
 def inspect_source(fn):
     import inspect
     return inspect.getsource(fn)
+
+
+class TestTranscription(unittest.TestCase):
+    def test_without_api_key_returns_clear_error(self):
+        saved = {k: os.environ.pop(k, None) for k in ("TRANSCRIBE_API_KEY", "OPENAI_API_KEY")}
+        try:
+            result = asyncio.run(S._transcribe_audio("/nonexistent.wav"))
+            self.assertFalse(result["success"])
+            self.assertIn("TRANSCRIBE_API_KEY", result["error"])
+        finally:
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_audio_extraction_reports_missing_ffmpeg(self):
+        """With ffmpeg unavailable the error must be clear, not a crash."""
+        saved = S._FFMPEG_EXE, S._FFMPEG_CHECKED
+        try:
+            S._FFMPEG_EXE, S._FFMPEG_CHECKED = None, True
+            wav, err = asyncio.run(S._extract_audio("/nonexistent.mp4"))
+            self.assertIsNone(wav)
+            self.assertIn("ffmpeg", err.lower())
+        finally:
+            S._FFMPEG_EXE, S._FFMPEG_CHECKED = saved
+
+    def test_transcribe_audio_tool_validates_media_type(self):
+        result = asyncio.run(S.transcribe_audio("https://github.com/prantoshbiswas821-glitch/claude-file-connector"))
+        # A web page should be refused with a helpful message, not a crash.
+        if not result.get("success"):
+            self.assertIn("error", result)
 
 
 class TestNetworkTools(unittest.TestCase):

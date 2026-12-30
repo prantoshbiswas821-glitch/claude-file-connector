@@ -2,8 +2,13 @@
 
 A **free remote MCP connector** for **claude.ai** (all Claude models, including Sonnet)
 that lets Claude **download files from websites and read them inside the chat** —
-web pages, PDFs, text/Markdown/CSV/JSON files, Word/Excel/PowerPoint documents,
-**images Claude can see**, and **videos analysed frame-by-frame** (with subtitles when present).
+web pages (cleaned to just the article), PDFs, text/Markdown/CSV/JSON files,
+EPUB books, Word/Excel/PowerPoint documents, **images Claude can see**,
+**videos analysed frame-by-frame** (with subtitles when present), and
+**audio/video transcribed to text**.
+
+It also **researches a topic for you** across open-access sources (Wikipedia,
+arXiv, Crossref) in a single call.
 
 It is designed so the downloads are **copyright-safe**: full text is only returned for
 openly-licensed or trusted open sources, pirated/paywalled sources are blocked, and
@@ -16,6 +21,10 @@ openly-licensed or trusted open sources, pirated/paywalled sources are blocked, 
 | Tool | What it does |
 |---|---|
 | `download_file(url, max_chars)` | Downloads one URL and returns its extracted text + licence verdict. |
+| `read_web_page(url, max_chars, include_links)` | Reads a page as a **clean article** — strips nav bars, ads, cookie banners, share buttons; returns the writing, the title, outbound links and "read more" links. |
+| `download_document(url, max_chars)` | Structure-aware download for **spreadsheets (xlsx/csv), EPUB, DOCX, PPTX** — keeps row/column boundaries so tables stay readable. |
+| `fetch_open_sources(topic, sources, …)` | Searches **Wikipedia, arXiv and Crossref** in parallel (free public APIs, no key) and returns a combined brief with URLs. |
+| `transcribe_audio(url, language, max_minutes)` | Transcribes the speech in an **audio or video file** to text. |
 | `inspect_url_license(url)` | Checks licence/robots status and content type first — call before downloading unknown sources. |
 | `download_multiple_files(urls, max_chars_per_file)` | Downloads up to 10 URLs in one call (small reading lists). |
 | `download_image(url, max_dimension)` | Downloads an image (JPG/PNG/WebP/GIF/BMP/TIFF) and returns it as a picture Claude can **see**, plus licence metadata. |
@@ -25,19 +34,29 @@ openly-licensed or trusted open sources, pirated/paywalled sources are blocked, 
 ### Media notes
 - **Images** are auto-oriented (EXIF), resized to ≤1568 px on the longest side, and returned in Claude's vision format. Animated GIFs return their first frame. SVG/HEIC may not decode — for SVG, `download_file` can read the markup.
 - **Video:** MCP has no raw-video type, so Claude receives frames (timestamps listed in the metadata) and any subtitle track. Ask it e.g. *"What's happening in this video?"* or *"Find the frame where the title appears."* Direct file URLs only — YouTube/Vimeo **page** links aren't supported (use the direct .mp4/.webm link from open sources such as Wikimedia Commons or the Internet Archive).
+- **Audio:** `transcribe_audio` accepts audio *and* video files (the audio track is extracted first with ffmpeg). It needs a speech-to-text key — see [Speech to text](#speech-to-text-optional) below.
+- The same copyright policy applies: open-licence/trusted media is marked safe with attribution; unknown-licence media is shown for **analysis only** with a warning to verify rights before reuse.
+
+### Media notes
+- **Images** are auto-oriented (EXIF), resized to ≤1568 px on the longest side, and returned in Claude's vision format. Animated GIFs return their first frame. SVG/HEIC may not decode — for SVG, `download_file` can read the markup.
+- **Video:** MCP has no raw-video type, so Claude receives frames (timestamps listed in the metadata) and any subtitle track. Ask it e.g. *"What's happening in this video?"* or *"Find the frame where the title appears."* Direct file URLs only — YouTube/Vimeo **page** links aren't supported (use the direct .mp4/.webm link from open sources such as Wikimedia Commons or the Internet Archive).
 - The same copyright policy applies: open-licence/trusted media is marked safe with attribution; unknown-licence media is shown for **analysis only** with a warning to verify rights before reuse.
 
 Example prompts in Claude after connecting:
 
-> Use `download_file` to download https://en.wikipedia.org/wiki/Photosynthesis and summarise it.
+> Use `read_web_page` on https://en.wikipedia.org/wiki/Photosynthesis and summarise it.
 >
 > Check `inspect_url_license` for https://arxiv.org/pdf/1706.03762 and then download it and explain the Transformer paper.
+>
+> Use `fetch_open_sources` to research "CRISPR gene editing" and give me a brief with sources.
 >
 > Download these three URLs with `download_multiple_files` and compare them: …
 >
 > Use `download_image` to look at https://commons.wikimedia.org/wiki/Special:FilePath/NGC_4414_(NASA-med).jpg?width=512 and describe the galaxy.
 >
 > Use `download_video_frames` on this direct MP4 link and tell me what happens over time: https://…/some-open-video.mp4
+>
+> Use `transcribe_audio` on this podcast MP3 and summarise the interview: https://…/episode.mp3
 
 ## Copyright safeguards (built in)
 
@@ -115,17 +134,52 @@ Render URL above is all you need, no API keys anywhere.
 | `MAX_DOWNLOAD_MB` | `15` | Hard cap per file download. |
 | `DEFAULT_MAX_CHARS` | `30000` | Default text returned per file. |
 | `MAX_VIDEO_MB` | `50` | Hard cap per video download (frames are extracted server-side; the video itself is never sent to Claude). |
+| `FETCH_RETRIES` | `2` | Extra attempts after a transient failure (429 / 5xx / network blip). |
+| `FETCH_RETRY_BACKOFF` | `0.6` | Seconds between retries, multiplied by the attempt number. |
+| `CACHE_TTL_SECONDS` | `600` | How long a downloaded file stays in the in-process cache. |
+| `CACHE_MAX_ENTRIES` | `64` | Maximum number of cached files (oldest evicted first). |
+| `TRANSCRIBE_API_KEY` | *(unset)* | Speech-to-text key. Without it, `transcribe_audio` explains how to enable it. |
+| `TRANSCRIBE_API_URL` | `https://api.openai.com/v1/audio/transcriptions` | Any OpenAI-compatible speech-to-text endpoint. |
+| `TRANSCRIBE_MODEL` | `whisper-1` | Model name sent to that endpoint. |
+
+## Speech to text (optional)
+
+`transcribe_audio` needs a speech-to-text service. Whisper cannot run locally here —
+Render's free tier has 512 MB of RAM and even the smallest Whisper model needs
+about 273 MB plus its runtime — so the connector calls an API instead.
+
+To enable it:
+
+1. Get a speech-to-text key (any OpenAI-compatible provider works).
+2. In Render: **Dashboard → your service → Environment → Add**:
+   - Key `TRANSCRIBE_API_KEY` — value is your key (marked *Secret*).
+3. Redeploy. `/health` will then show `"transcription_configured": true`.
+
+Without a key the tool stays available and explains what is missing, so nothing breaks.
 
 ## Limits & troubleshooting
 
 - **"Too large"** — files over 15 MB are refused. Prefer the PDF/text version of a source.
-- **Binary files** (audio, `.zip`, archives) are reported but not parsed — ask Claude to fetch the source page instead. (Images and video are handled by the dedicated media tools.)
+- **Binary files** (`.zip`, archives) are reported but not parsed — ask Claude to fetch the source page instead. (Images, video and audio are handled by the dedicated media tools.)
 - **Video page links (YouTube etc.)** — paste the direct `.mp4`/`.webm` file URL instead; page scraping is against those sites' terms.
 - **Image returns text but no picture?** — make sure you're using a vision-capable Claude model/chat (all current Sonnet models are); the image is delivered as MCP image content.
 - **"Couldn't detect the sign-in method"** — Claude probes `/.well-known/oauth-*` to work out how to sign in. This server has no auth and answers those paths with a JSON `404`; make sure the deployed build is current (`git log` on Render, or check the Live logs for the latest commit). If the dialog still can't detect it, pick **No sign-in** manually and continue.
 - **Connector shows as disconnected in Claude** — open your Render URL `/health`; if it responds, re-add the connector with the exact `https://….onrender.com/mcp` URL (no trailing spaces, HTTPS required).
 - **First message is slow** — free-tier wake-up; subsequent calls are fast.
 - **Licence shows `unknown_license`** — the excerpt is for review only. If the content is genuinely open (e.g. a university PDF with a CC notice), the detector looks for CC/public-domain/MIT/Apache/BSD/GPL wording in the page or document.
+- **`transcribe_audio` says it is not configured** — set `TRANSCRIBE_API_KEY` (see above).
+
+## Running the tests
+
+```bash
+python -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python tests/test_server.py      # 48 unit tests, no network needed
+.venv/bin/python tests/live_check.py       # 24 checks against a running server
+.venv/bin/python tests/mock_sources.py     # research + speech-to-text against local mocks
+```
+
+`tests/live_check.py` expects the server to be running on port 8000
+(`python server.py`). The mock test starts its own local servers.
 
 ## Files
 
@@ -133,6 +187,9 @@ Render URL above is all you need, no API keys anywhere.
 - `requirements.txt` — Python dependencies (all free/open-source).
 - `render.yaml` — one-click Render Blueprint config.
 - `LICENSE` — MIT, for this connector's own code.
+- `tests/test_server.py` — unit tests (extractors, validation, licence, caching).
+- `tests/live_check.py` — end-to-end MCP protocol checks.
+- `tests/mock_sources.py` — mock-server tests for the research and speech-to-text tools.
 
 *Licence note: this project only helps retrieve content that its publisher has
 made available under open terms. You are still responsible for following each
