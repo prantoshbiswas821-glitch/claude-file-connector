@@ -179,7 +179,7 @@ def main():
     failed += 0 if ok else 1
 
     res = call_tool("find_video_moment", {"url": "https://github.com/prantoshbiswas821-glitch/claude-file-connector",
-                                           "around_seconds": 5})
+                                           "query": "5"})
     ok = (not res.get("success")) and ("web page" in res.get("error", "").lower()
                                        or "Download failed" in res.get("error", ""))
     passed += check("find_video_moment refuses a web page", ok, res.get("error"))

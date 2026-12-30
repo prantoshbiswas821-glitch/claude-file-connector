@@ -326,6 +326,89 @@ class TestToolSurface(unittest.TestCase):
             self.assertTrue((tool.description or "").strip(), tool.name)
 
 
+class TestToolSchemas(unittest.TestCase):
+    """The schemas Claude re-reads on every request must be small and valid."""
+
+    def _tools(self):
+        import asyncio as _a
+
+        async def _list():
+            return await S.mcp.list_tools()
+
+        return asyncio.run(_list())
+
+    def test_no_redundant_pydantic_titles(self):
+        """Pydantic's per-argument "title" fields are pure boilerplate."""
+        for tool in self._tools():
+            self.assertNotIn("title", tool.inputSchema, tool.name)
+            for prop, spec in tool.inputSchema.get("properties", {}).items():
+                self.assertNotIn("title", spec, f"{tool.name}.{prop}")
+
+    def test_schemas_keep_their_types(self):
+        """Stripping the titles must not remove the useful parts."""
+        for tool in self._tools():
+            schema = tool.inputSchema
+            self.assertEqual(schema.get("type"), "object", tool.name)
+            for prop, spec in schema.get("properties", {}).items():
+                self.assertTrue(
+                    "type" in spec or "anyOf" in spec or "enum" in spec,
+                    f"{tool.name}.{prop} lost its type")
+            for required in schema.get("required", []):
+                self.assertIn(required, schema.get("properties", {}),
+                              f"{tool.name} requires unknown arg {required}")
+
+    def test_schemas_are_valid_json_schema(self):
+        try:
+            from jsonschema import Draft7Validator
+        except ImportError:
+            self.skipTest("jsonschema not installed")
+        for tool in self._tools():
+            Draft7Validator.check_schema(tool.inputSchema)
+
+    def test_fixed_overhead_is_bounded(self):
+        """Guard against the schema text quietly growing back."""
+        import asyncio as _a
+
+        async def _list():
+            return await S.mcp.list_tools()
+
+        tools = asyncio.run(_list())
+        total = sum(len((t.description or "")) + len(json.dumps(t.inputSchema))
+                    for t in tools)
+        # 3,775 tokens was the original; the trimmed set must stay well under it.
+        self.assertLess(total, 11500, f"tool schemas grew to {total} chars")
+
+
+class TestLeanDefaults(unittest.TestCase):
+    """Defaults should be small, but the tools must still allow more."""
+
+    def test_text_defaults_are_lean(self):
+        self.assertLessEqual(S.DEFAULT_MAX_CHARS, 15000)
+        self.assertLessEqual(S.WEB_PAGE_MAX_CHARS, 12000)
+        self.assertLessEqual(S.OPEN_SOURCE_MAX_CHARS, 3000)
+
+    def test_image_and_frame_defaults_are_lean(self):
+        self.assertLessEqual(S.DEFAULT_IMAGE_DIMENSION, 1024)
+        self.assertLessEqual(S.DEFAULT_FRAME_DIMENSION, 768)
+        self.assertLessEqual(S.DEFAULT_FRAME_COUNT, 4)
+
+    def test_defaults_still_allow_more_on_request(self):
+        """The maximums must stay well above the defaults."""
+        self.assertGreater(50000, S.DEFAULT_MAX_CHARS)
+        self.assertGreater(2048, S.DEFAULT_IMAGE_DIMENSION)
+        self.assertGreater(2048, S.DEFAULT_FRAME_DIMENSION)
+        self.assertGreater(12, S.DEFAULT_FRAME_COUNT)
+
+    def test_tool_signatures_use_the_lean_defaults(self):
+        import inspect
+        sig = inspect.signature(S.download_file)
+        self.assertEqual(sig.parameters["max_chars"].default, S.DEFAULT_MAX_CHARS)
+        sig = inspect.signature(S.read_web_page)
+        self.assertEqual(sig.parameters["max_chars"].default, S.WEB_PAGE_MAX_CHARS)
+        sig = inspect.signature(S.download_image)
+        self.assertEqual(sig.parameters["max_dimension"].default, S.DEFAULT_IMAGE_DIMENSION)
+
+
 class TestHealthAndDiscovery(unittest.TestCase):
     def test_health_payload(self):
         import asyncio as _a

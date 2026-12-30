@@ -224,7 +224,7 @@ class TestFindVideoMoment(unittest.TestCase):
         require("scenes")
         with _serve(VIDEO_DIR) as base:
             result = asyncio.run(S.find_video_moment(
-                base + "/scenes.mp4", around_seconds=2.0, window_seconds=4.0,
+                base + "/scenes.mp4", query="2",
                 frame_count=3, max_dimension=256))
             payload = _json_of(result[0].text)
             self.assertTrue(payload["success"], payload.get("error"))
@@ -246,14 +246,18 @@ class TestFindVideoMoment(unittest.TestCase):
                 base + "/scenes.mp4", match="scene", frame_count=2, max_dimension=256))
             payload = _json_of(result[0].text)
             self.assertTrue(payload["success"], payload.get("error"))
-            self.assertEqual(payload["scene_changes"], 1)
-            self.assertAlmostEqual(payload["scene_change_timestamps"][0], 8.0, delta=0.4)
+            self.assertEqual(payload["scene_change_count"], 1)
+            # The outline carries the scene-change timestamps; there is no
+            # separate timestamp list, to avoid repeating the same data.
+            cuts = [o["t"] for o in payload["outline"] if o["kind"] == "scene_change"]
+            self.assertEqual(len(cuts), 1)
+            self.assertAlmostEqual(cuts[0], 8.0, delta=0.4)
 
     def test_reports_video_metadata(self):
         require("multi")
         with _serve(VIDEO_DIR) as base:
             result = asyncio.run(S.find_video_moment(
-                base + "/multi.mp4", around_seconds=1.0, frame_count=2, max_dimension=256))
+                base + "/multi.mp4", query="1", frame_count=2, max_dimension=256))
             payload = _json_of(result[0].text)
             self.assertTrue(payload["success"], payload.get("error"))
             self.assertEqual(payload["video"]["resolution"], "640x360")
@@ -268,6 +272,67 @@ class TestFindVideoMoment(unittest.TestCase):
             self.assertTrue(payload["success"], payload.get("error"))
             self.assertTrue(payload["black_intervals"])
             self.assertAlmostEqual(payload["black_intervals"][0]["start"], 5.0, delta=0.4)
+
+    def test_mode_word_in_query_is_honoured(self):
+        """"scene" typed as the query should behave like match="scene"."""
+        require("scenes")
+        with _serve(VIDEO_DIR) as base:
+            for word, expected in (("scene", "scene"), ("cuts", "scene"),
+                                   ("scene change", "scene"), ("black", "black"),
+                                   ("fade", "black"), ("silence", "silence"),
+                                   ("silent", "silence"), ("speech", "speech"),
+                                   ("talking", "speech")):
+                result = asyncio.run(S.find_video_moment(
+                    base + "/scenes.mp4", query=word, frame_count=2, max_dimension=256))
+                payload = _json_of(result[0].text)
+                self.assertEqual(payload.get("match_mode"), expected,
+                                 f"query {word!r} -> {payload.get('match_mode')!r}")
+
+    def test_plain_text_query_is_not_mistaken_for_a_mode(self):
+        """A real sentence must stay a text query, not become a match mode."""
+        require("scenes")
+        with _serve(VIDEO_DIR) as base:
+            result = asyncio.run(S.find_video_moment(
+                base + "/scenes.mp4", query="the title slide",
+                frame_count=2, max_dimension=256))
+            payload = _json_of(result[0].text)
+            self.assertEqual(payload.get("match_mode"), "any")
+            self.assertEqual(payload.get("query"), "the title slide")
+
+    def test_timestamp_query_is_used_as_the_moment(self):
+        """A timestamp in the query jumps to that point."""
+        require("scenes")
+        with _serve(VIDEO_DIR) as base:
+            result = asyncio.run(S.find_video_moment(
+                base + "/scenes.mp4", query="8", frame_count=2, max_dimension=256))
+            payload = _json_of(result[0].text)
+            self.assertTrue(payload["success"], payload.get("error"))
+            section = payload["sections_found"][0]
+            # The window is centred on the requested moment.
+            centre = (section["start_seconds"] + section["end_seconds"]) / 2
+            self.assertLess(abs(centre - 8.0), 1.0)
+
+
+class TestTimestampQueryParsing(unittest.TestCase):
+    """The merged query argument accepts plain seconds and clock timestamps."""
+
+    def test_plain_seconds(self):
+        self.assertAlmostEqual(S._parse_timestamp_query("95"), 95.0, places=3)
+        self.assertAlmostEqual(S._parse_timestamp_query("95.5"), 95.5, places=3)
+
+    def test_minute_second_formats(self):
+        self.assertAlmostEqual(S._parse_timestamp_query("1m35s"), 95.0, places=3)
+        self.assertAlmostEqual(S._parse_timestamp_query("2m"), 120.0, places=3)
+        self.assertAlmostEqual(S._parse_timestamp_query("45s"), 45.0, places=3)
+
+    def test_clock_formats(self):
+        self.assertAlmostEqual(S._parse_timestamp_query("1:02:30"), 3750.0, places=3)
+        self.assertAlmostEqual(S._parse_timestamp_query("2:30"), 150.0, places=3)
+
+    def test_prose_and_empty_are_not_timestamps(self):
+        self.assertIsNone(S._parse_timestamp_query("the title slide"))
+        self.assertIsNone(S._parse_timestamp_query(""))
+        self.assertIsNone(S._parse_timestamp_query(None))
 
 
 def _json_of(text):

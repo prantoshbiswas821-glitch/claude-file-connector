@@ -31,18 +31,18 @@ openly-licensed or trusted open sources, pirated/paywalled sources are blocked, 
 | `download_image(url, max_dimension)` | Downloads an image (JPG/PNG/WebP/GIF/BMP/TIFF) and returns it as a picture Claude can **see**, plus licence metadata. |
 | `inspect_media_url(url)` | HEAD-based check for image/video links: kind, size, licence verdict — before downloading. |
 | `download_video_frames(url, frame_count, max_dimension)` | Downloads a direct video file (MP4/WebM/MOV/MKV/AVI, ≤50 MB) and returns evenly-spaced **frames as images** + full video metadata (resolution, fps, codec, audio) + embedded subtitles as text. |
-| `find_video_moment(url, query, around_seconds, match, …)` | **Finds the moment** in a long video: detects scene cuts, black/fade gaps and silent stretches, then returns that section as timestamped frames plus a structural outline. |
+| `find_video_moment(url, query, match, …)` | **Finds the moment** in a long video: detects scene cuts, black/fade gaps and silent stretches, then returns that section as timestamped frames plus a structural outline. `query` accepts plain words, a timestamp (`"95"`, `"1m35s"`) or a mode word (`"scene"`, `"silence"`). |
 
 ### Media notes
-- **Images** are auto-oriented (EXIF), resized to ≤1568 px on the longest side, and returned in Claude's vision format. Animated GIFs return their first frame. SVG/HEIC may not decode — for SVG, `download_file` can read the markup.
+- **Images** are auto-oriented (EXIF), resized to ≤1024 px on the longest side by default (up to 2048 px on request), and returned in Claude's vision format. Animated GIFs return their first frame. SVG/HEIC may not decode — for SVG, `download_file` can read the markup.
 - **Video:** MCP has no raw-video type, so Claude receives frames (each one labelled with its timestamp) and any subtitle track. Ask it e.g. *"What's happening in this video?"* or *"Find the frame where the title appears."* Direct file URLs only — YouTube/Vimeo **page** links aren't supported (use the direct .mp4/.webm link from open sources such as Wikimedia Commons or the Internet Archive).
-- **Finding a moment:** `find_video_moment` is the tool for long videos. It maps the structure of the video first — **scene cuts** (via ffmpeg's scene-change detection), **black/fade gaps** and **silent stretches** — then returns the interesting section as a short filmstrip of timestamped frames, together with a timestamped outline of the whole video. Match modes: `scene`, `black`, `silence`, `speech` (the parts where someone is talking) or `any`. Pass `around_seconds` to jump straight to a timestamp instead of searching.
+- **Finding a moment:** `find_video_moment` is the tool for long videos. It maps the structure of the video first — **scene cuts** (via ffmpeg's scene-change detection), **black/fade gaps** and **silent stretches** — then returns the interesting section as a short filmstrip of timestamped frames, together with a timestamped outline of the whole video. Match modes: `scene`, `black`, `silence`, `speech` (the parts where someone is talking) or `any`. The `query` argument does double duty: pass plain words to describe what you're after, a timestamp (`"95"`, `"1m35s"`, `"1:02:30"`) to jump straight there, or a bare mode word (`"scene"`, `"black"`, `"silence"`, `"speech"`) to pick a match mode.
 - **Video metadata:** both video tools report resolution, aspect ratio, fps, codec, pixel format, bitrate, and audio codec/channels/sample rate — so Claude can tell 4K from 480p and judge whether the source is good enough to edit.
 - **Audio:** `transcribe_audio` accepts audio *and* video files (the audio track is extracted first with ffmpeg). It needs a speech-to-text key — see [Speech to text](#speech-to-text-optional) below.
 - The same copyright policy applies: open-licence/trusted media is marked safe with attribution; unknown-licence media is shown for **analysis only** with a warning to verify rights before reuse.
 
 ### Media notes
-- **Images** are auto-oriented (EXIF), resized to ≤1568 px on the longest side, and returned in Claude's vision format. Animated GIFs return their first frame. SVG/HEIC may not decode — for SVG, `download_file` can read the markup.
+- **Images** are auto-oriented (EXIF), resized to ≤1024 px on the longest side by default (up to 2048 px on request), and returned in Claude's vision format. Animated GIFs return their first frame. SVG/HEIC may not decode — for SVG, `download_file` can read the markup.
 - **Video:** MCP has no raw-video type, so Claude receives frames (timestamps listed in the metadata) and any subtitle track. Ask it e.g. *"What's happening in this video?"* or *"Find the frame where the title appears."* Direct file URLs only — YouTube/Vimeo **page** links aren't supported (use the direct .mp4/.webm link from open sources such as Wikimedia Commons or the Internet Archive).
 - The same copyright policy applies: open-licence/trusted media is marked safe with attribution; unknown-licence media is shown for **analysis only** with a warning to verify rights before reuse.
 
@@ -138,7 +138,13 @@ Render URL above is all you need, no API keys anywhere.
 |---|---|---|
 | `PORT` | `8000` | Set automatically by Render; for local runs. |
 | `MAX_DOWNLOAD_MB` | `15` | Hard cap per file download. |
-| `DEFAULT_MAX_CHARS` | `30000` | Default text returned per file. |
+| `DEFAULT_MAX_CHARS` | `12000` | Default text returned per file. |
+| `WEB_PAGE_MAX_CHARS` | `10000` | Default article text returned by `read_web_page`. |
+| `OPEN_SOURCE_MAX_CHARS` | `2000` | Default length of each search-result snippet. |
+| `DEFAULT_RESULTS_PER_SOURCE` | `3` | Default results per source in `fetch_open_sources`. |
+| `DEFAULT_IMAGE_DIMENSION` | `1024` | Default longest side of a returned image, in pixels. |
+| `DEFAULT_FRAME_COUNT` | `3` | Default number of video frames returned. |
+| `DEFAULT_FRAME_DIMENSION` | `768` | Default longest side of a returned frame, in pixels. |
 | `MAX_VIDEO_MB` | `50` | Hard cap per video download (frames are extracted server-side; the video itself is never sent to Claude). |
 | `FETCH_RETRIES` | `2` | Extra attempts after a transient failure (429 / 5xx / network blip). |
 | `FETCH_RETRY_BACKOFF` | `0.6` | Seconds between retries, multiplied by the attempt number. |
@@ -147,6 +153,29 @@ Render URL above is all you need, no API keys anywhere.
 | `TRANSCRIBE_API_KEY` | *(unset)* | Speech-to-text key. Without it, `transcribe_audio` explains how to enable it. |
 | `TRANSCRIBE_API_URL` | `https://api.openai.com/v1/audio/transcriptions` | Any OpenAI-compatible speech-to-text endpoint. |
 | `TRANSCRIBE_MODEL` | `whisper-1` | Model name sent to that endpoint. |
+
+## Lean by default, more on request
+
+Claude re-reads this connector's tool list on **every** message, so the tool
+schemas are a fixed cost per message, and whatever the tools return is added
+on top. Both are kept small so a conversation stays cheap:
+
+- **Fixed cost** — the tool schemas are trimmed (Pydantic's redundant
+  `title` fields are stripped) and the shared format/limit/copyright rules
+  live once in the server instructions rather than being repeated in every
+  tool description. `tests/measure_tokens.py` prints the current figure.
+- **Variable cost** — the tools return a short excerpt, a few small frames or
+  a modest image by default.
+
+Nothing is capped below what the tools can do. Claude can always ask for more
+by passing a larger `max_chars`, `max_results_per_source`, `frame_count` or
+`max_dimension`, and the limits allow far more than the defaults.
+
+Run the measurement harness to see the current numbers:
+
+```bash
+python tests/measure_tokens.py
+```
 
 ## Speech to text (optional)
 

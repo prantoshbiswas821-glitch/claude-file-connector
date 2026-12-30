@@ -63,11 +63,28 @@ from starlette.responses import JSONResponse
 PORT = int(os.getenv("PORT", "8000"))
 MAX_DOWNLOAD_MB = int(os.getenv("MAX_DOWNLOAD_MB", "15"))
 MAX_DOWNLOAD_BYTES = MAX_DOWNLOAD_MB * 1024 * 1024
-DEFAULT_MAX_CHARS = int(os.getenv("DEFAULT_MAX_CHARS", "30000"))
+
+# How much text a tool returns unless the caller asks for more.
+#
+# These defaults are deliberately lean: the connector is called by Claude, so
+# every character returned lands in the conversation and costs credits. The
+# tools stay fully capable - passing a larger max_chars (or max_results) gets
+# more, so a caller that needs the whole document just asks for it.
+DEFAULT_MAX_CHARS = int(os.getenv("DEFAULT_MAX_CHARS", "12000"))
+WEB_PAGE_MAX_CHARS = int(os.getenv("WEB_PAGE_MAX_CHARS", "10000"))
+OPEN_SOURCE_MAX_CHARS = int(os.getenv("OPEN_SOURCE_MAX_CHARS", "2000"))
+DEFAULT_RESULTS_PER_SOURCE = int(os.getenv("DEFAULT_RESULTS_PER_SOURCE", "3"))
+DEFAULT_IMAGE_DIMENSION = int(os.getenv("DEFAULT_IMAGE_DIMENSION", "1024"))
+DEFAULT_FRAME_COUNT = int(os.getenv("DEFAULT_FRAME_COUNT", "3"))
+DEFAULT_FRAME_DIMENSION = int(os.getenv("DEFAULT_FRAME_DIMENSION", "768"))
+
 MAX_VIDEO_MB = int(os.getenv("MAX_VIDEO_MB", "50"))
 MAX_VIDEO_BYTES = MAX_VIDEO_MB * 1024 * 1024
 UNKNOWN_LICENSE_MAX_CHARS = 3000
 USER_AGENT = "Claude-FileConnector/1.0 (open-license file downloader; respects robots.txt)"
+
+# How much video around a hit find_video_moment shows, in seconds.
+VIDEO_WINDOW_SECONDS = 10.0
 
 # Retry / cache tuning -------------------------------------------------------
 FETCH_RETRIES = int(os.getenv("FETCH_RETRIES", "2"))          # extra attempts after the first
@@ -111,37 +128,75 @@ def _cache_put(url: str, data: bytes, content_type: str, final_url: str) -> None
 mcp = FastMCP(
     "Claude File Connector",
     instructions=(
-        "You can download files from public website URLs and read their text, "
-        "view images, analyse videos frame-by-frame, and research a topic across "
-        "open-access sources. "
-        "Tool choice: use read_web_page for articles, blog posts and documentation "
-        "pages (it strips menus, adverts and cookie banners and returns just the "
-        "writing, plus the page's links); use download_file for documents and data "
-        "files; use download_document for spreadsheets (xlsx/csv), EPUB books, "
-        "DOCX and PPTX; use download_image for pictures; use download_video_frames "
-        "for video files (it returns representative frames plus any embedded "
-        "subtitles — MCP cannot carry raw video); use find_video_moment to "
-        "locate a specific moment inside a long video (it finds scene cuts, "
-        "black gaps and silent stretches, and returns that section as frames "
-        "with timestamps); use transcribe_audio for the "
-        "spoken words in an audio or video file; use fetch_open_sources to "
-        "research a topic across Wikipedia, arXiv and Crossref at once; use "
-        "inspect_url_license or inspect_media_url to check copyright/licence "
-        "status before downloading unknown files. "
-        "Only rely on the full text when license_status shows an open licence "
-        "or a trusted open source. If license_status is 'unknown_license', only "
-        "a short excerpt was returned: summarise/quote briefly, tell the user "
-        "the licence could not be verified, and do not reproduce large amounts. "
-        "For images/videos with unknown licence, describe/analyse what you see but "
-        "warn the user the licence is unverified before any reuse or republication. "
-        "Always credit the source URL and licence you detected. Never use these "
-        "tools for pirated or paywalled content — blocked domains will be refused."
+        "Read files from public URLs: web pages, PDFs, Office docs, "
+        "spreadsheets, EPUB, images, and video analysed frame by frame. Also "
+        "researches a topic across open-access sources. "
+        "TOOL CHOICE: read_web_page for articles and docs (strips menus, ads, "
+        "cookie banners); download_file for other documents and data; "
+        "download_document for xlsx/csv/EPUB/docx/pptx; download_image for "
+        "pictures; download_video_frames for a general video overview; "
+        "find_video_moment to locate a moment in a long video (scene cuts, "
+        "black gaps, silent stretches); transcribe_audio for speech; "
+        "fetch_open_sources to research across Wikipedia/arXiv/Crossref; "
+        "inspect_url_license or inspect_media_url for unknown sources. "
+        "FORMATS: text, md, csv, json, xml, log, py, js, yml, rtf, latex, "
+        "ipynb, jsonl, pdf, html, docx, xlsx, pptx, epub; jpg/png/webp/gif/bmp/"
+        "tiff; video and audio via ffmpeg. "
+        "LIMITS: 15 MB per file, 50 MB per video. Direct file URLs only - "
+        "YouTube/Vimeo page links are not supported. "
+        "OUTPUT IS LEAN BY DEFAULT: tools return a short excerpt, a few frames "
+        "or a small image so responses stay cheap. When the caller needs more, "
+        "pass a larger max_chars, frame_count or max_dimension - the limits "
+        "allow far more than the defaults. "
+        "COPYRIGHT: full text comes back only for open licences (CC, public "
+        "domain, MIT/Apache/BSD/GPL) or trusted open hosts (.gov, Wikipedia, "
+        "arXiv, PLOS). With license_status 'unknown_license' only a short "
+        "excerpt is returned: summarise or quote briefly, say the licence is "
+        "unverified, and do not reproduce large amounts. For images and video "
+        "of unknown licence, describe what you see but warn before any reuse. "
+        "Always credit the source URL and licence. Pirated and paywalled "
+        "sources are refused."
     ),
     host="0.0.0.0",
     port=PORT,
     stateless_http=True,
     log_level="INFO",
 )
+
+
+# --------------------------------------------------------------------------
+# Trim the tool schemas
+#
+# Claude re-receives the full tool list with EVERY request to this connector,
+# so the schema text is a fixed per-message cost. Pydantic adds a "title" to
+# every argument ("Url", "Max Results Per Source", ...) plus one for the
+# arguments model itself; none of it helps the model choose a tool, and across
+# eleven tools it is close to a thousand characters of pure noise.
+#
+# Stripping it keeps the schema valid JSON Schema - the property names and
+# types, which are what actually matter, are untouched.
+# --------------------------------------------------------------------------
+
+def _strip_schema_titles(schema: dict) -> dict:
+    """Remove redundant "title" keys from a JSON schema, recursively."""
+    if not isinstance(schema, dict):
+        return schema
+    cleaned = {k: v for k, v in schema.items() if k != "title"}
+    for key, value in cleaned.items():
+        if isinstance(value, dict):
+            cleaned[key] = _strip_schema_titles(value)
+        elif isinstance(value, list):
+            cleaned[key] = [
+                _strip_schema_titles(v) if isinstance(v, dict) else v for v in value
+            ]
+    return cleaned
+
+
+def _slim_tool_schemas() -> None:
+    """Apply the schema trim to every registered tool."""
+    for tool in mcp._tool_manager.list_tools():
+        if isinstance(tool.parameters, dict):
+            tool.parameters = _strip_schema_titles(tool.parameters)
 
 # --------------------------------------------------------------------------
 # Copyright / safety policy data
@@ -860,9 +915,7 @@ async def _download(url: str, max_chars: int) -> dict:
             "truncated": len(text) > len(excerpt),
             "char_count_returned": len(excerpt),
             "total_chars_available": len(text),
-            "copyright_note": "No clear open licence was detected for this source, so only a short excerpt is "
-                              "returned for review/summary. Verify the licence/rights before copying, "
-                              "republishing, or using the content beyond brief quotation.",
+            "copyright_note": "Licence not verified - short excerpt only. Check rights before reusing.",
         })
         return result
 
@@ -872,9 +925,7 @@ async def _download(url: str, max_chars: int) -> dict:
         "truncated": len(text) > len(excerpt),
         "char_count_returned": len(excerpt),
         "total_chars_available": len(text),
-        "copyright_note": "Open licence / trusted open source detected. Still attribute the source and "
-                          "follow the licence terms (e.g. CC BY requires attribution; CC BY-SA also "
-                          "requires sharing derivatives under the same licence).",
+        "copyright_note": "Open licence detected - attribute the source and follow its terms.",
     })
     return result
 
@@ -1103,6 +1154,35 @@ def _format_timestamp(seconds: float) -> str:
     minutes = int((seconds % 3600) // 60)
     secs = seconds % 60
     return f"{hours}:{minutes:02d}:{secs:06.3f}"
+
+
+def _parse_timestamp_query(text: str) -> float | None:
+    """Interpret a query as a timestamp, or return None if it is prose.
+
+    Accepts "95", "95.5", "1m35s", "2:30" and "1:02:30". Anything else is
+    treated as a natural-language description of what to look for.
+    """
+    raw = (text or "").strip().lower()
+    if not raw:
+        return None
+    # Plain seconds: "95" or "95.5"
+    if re.fullmatch(r"\d+(?:\.\d+)?", raw):
+        return float(raw)
+    # Clock style: "1:02:30" or "2:30"
+    if re.fullmatch(r"(?:\d+:){1,2}\d+(?:\.\d+)?", raw):
+        parts = [float(p) for p in raw.split(":")]
+        if len(parts) == 2:
+            return parts[0] * 60 + parts[1]
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    # Human style: "1m35s", "2m", "45s"
+    m = re.fullmatch(r"(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+(?:\.\d+)?)s)?", raw)
+    if m and any(m.groups()):
+        hours = float(m.group(1) or 0)
+        minutes = float(m.group(2) or 0)
+        seconds = float(m.group(3) or 0)
+        total = hours * 3600 + minutes * 60 + seconds
+        return total if total > 0 else None
+    return None
 
 
 _FFMPEG_EXE: str | None = None
@@ -1595,14 +1675,8 @@ async def download_file(url: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
     """Download a file or web page from a public URL and return its extracted text.
 
     Use this to read articles, PDFs, plain-text/Markdown/CSV/JSON files and
-    Office documents (docx/xlsx/pptx) from the web. For pictures use download_image
-    and for video files use download_video_frames instead. Full text is returned
-    only when an open licence (Creative Commons, public domain,
-    MIT/Apache/BSD/GPL) or a trusted open source (e.g. .gov sites,
-    Wikipedia/Wikimedia, arXiv, PLOS) is detected; otherwise only a short
-    excerpt is returned with a copyright warning. Pirated/paywalled sources
-    and robots.txt-blocked URLs are refused. Max download size is 15 MB
-    (configurable) and returned text is capped at max_chars (default 30000).
+    Office documents (docx/xlsx/pptx) from the web. For pictures use
+    download_image and for video files use download_video_frames instead.
 
     Args:
         url: The http(s) URL of the file/page to download.
@@ -1618,8 +1692,7 @@ async def download_file(url: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
 async def inspect_url_license(url: str) -> dict:
     """Check whether a URL is safe to download under an open licence, WITHOUT
     dumping its full content. Returns licence status, robots.txt result,
-    content type, size and a small preview. Call this first for unfamiliar
-    sources, then use download_file for the content.
+    content type, size and a small preview.
 
     Args:
         url: The http(s) URL to inspect.
@@ -1652,12 +1725,14 @@ async def inspect_url_license(url: str) -> dict:
 
 
 @mcp.tool()
-async def download_multiple_files(urls: list[str], max_chars_per_file: int = 8000) -> dict:
+async def download_multiple_files(urls: list[str], max_chars_per_file: int = 3000) -> dict:
     """Download several URLs in one call and return extracted text for each.
 
-    Handy for reading a small reading list (e.g. a few arXiv/Wikipedia/government
-    PDFs) in a single step. Each result follows the same licence rules as
-    download_file. Keep lists small (free tier, ~4 URLs recommended).
+    Handy for reading a small reading list (e.g. a few arXiv/Wikipedia/
+    government PDFs) in a single step. Keep lists small (~4 URLs recommended).
+
+    The default is a short excerpt per file so a long list stays cheap; pass a
+    larger max_chars_per_file for the full text of any one document.
 
     Args:
         urls: List of http(s) URLs to download.
@@ -1678,20 +1753,14 @@ async def download_multiple_files(urls: list[str], max_chars_per_file: int = 800
 
 
 @mcp.tool()
-async def read_web_page(url: str, max_chars: int = 20000, include_links: bool = True) -> dict:
+async def read_web_page(url: str, max_chars: int = WEB_PAGE_MAX_CHARS, include_links: bool = True) -> dict:
     """Read a web page as a clean article — just the writing, no menus or ads.
 
-    Prefer this over download_file when the URL is a news article, blog post or
-    documentation page: it strips navigation bars, cookie banners, adverts,
+    Prefer this over download_file for news articles, blog posts and
+    documentation pages: it strips navigation bars, cookie banners, adverts,
     newsletter prompts, share buttons and "related articles" blocks, and
     returns the article body, its title and (optionally) the outbound links.
-
-    It also returns a short list of "next page" links when the page looks
-    truncated behind a "read more" or pagination control, so you can fetch the
-    continuation in a second call.
-
-    Licence rules are the same as download_file: full text comes back only for
-    open-licence or trusted sources, otherwise a short excerpt with a warning.
+    Also returns "next page" links when a page looks truncated.
 
     Args:
         url: The http(s) URL of the page to read.
@@ -1755,9 +1824,7 @@ async def read_web_page(url: str, max_chars: int = 20000, include_links: bool = 
                 "robots_allowed": fetched.get("robots_allowed"),
                 "links": links,
                 "continue_links": continue_links,
-                "copyright_note": "No clear open licence was detected for this source, so only a short excerpt is "
-                                  "returned for review/summary. Verify the licence/rights before copying or "
-                                  "republishing.",
+                "copyright_note": "Licence not verified - short excerpt only. Check rights before reusing.",
             }
 
         excerpt = article_text[:max_chars]
@@ -1776,8 +1843,7 @@ async def read_web_page(url: str, max_chars: int = 20000, include_links: bool = 
             "links": links,
             "continue_links": continue_links,
             "used_article_container": parsed["used_article_container"],
-            "copyright_note": "Open licence / trusted open source detected. Still attribute the source and follow "
-                              "the licence terms.",
+            "copyright_note": "Open licence detected - attribute the source and follow its terms.",
         }
     except Exception as exc:
         return {"success": False, "error": f"Could not read page: {exc}", "url": url}
@@ -1790,8 +1856,6 @@ async def download_document(url: str, max_chars: int = DEFAULT_MAX_CHARS) -> dic
     Like download_file, but smarter about structure: spreadsheets (xlsx/csv)
     come back as tab-separated rows so columns stay separate, EPUB books are
     parsed chapter by chapter, and DOCX/PPTX titles are preserved.
-
-    Use download_file for anything else, or read_web_page for HTML articles.
 
     Args:
         url: The http(s) URL of the document.
@@ -1927,19 +1991,13 @@ async def _fetch_xml(url: str, params: dict | None = None) -> dict:
 
 @mcp.tool()
 async def fetch_open_sources(topic: str, sources: list[str] | None = None,
-                             max_results_per_source: int = 5,
+                             max_results_per_source: int = DEFAULT_RESULTS_PER_SOURCE,
                              fetch_full_text: bool = False) -> dict:
     """Search several open-access sources at once and return a combined brief.
 
-    Uses free public APIs that need no account or API key:
-      * "wikipedia" - encyclopaedia articles (CC BY-SA)
-      * "arxiv"     - preprint abstracts (open access)
-      * "crossref"  - scholarly works metadata and abstracts
-
-    Every result carries a URL so you can download the full document afterwards
-    with download_file or read_web_page. Set fetch_full_text=True to also pull
-    the readable text of Wikipedia articles, which makes the brief much richer
-    but slower.
+    Uses free public APIs that need no account or API key: "wikipedia",
+    "arxiv" and "crossref". Every result carries a URL so you can download
+    the full document afterwards with download_file or read_web_page.
 
     Args:
         topic: What to search for, in plain words (e.g. "CRISPR gene editing").
@@ -1956,7 +2014,7 @@ async def fetch_open_sources(topic: str, sources: list[str] | None = None,
     if unknown:
         return {"success": False,
                 "error": f"Unknown source(s): {', '.join(unknown)}. Choose from: wikipedia, arxiv, crossref."}
-    limit = max(1, min(int(max_results_per_source or 5), 10))
+    limit = max(1, min(int(max_results_per_source or DEFAULT_RESULTS_PER_SOURCE), 10))
 
     fetchers = {
         "wikipedia": lambda: _search_wikipedia(topic, limit),
@@ -2000,16 +2058,25 @@ async def fetch_open_sources(topic: str, sources: list[str] | None = None,
                 if outcome.get("success"):
                     item["full_text"] = outcome.get("article_text", "")[:8000]
 
+    # Trim the abstracts so a search across three sources stays small; the
+    # caller can pull the full document with download_file / read_web_page.
+    for item in flat:
+        snippet = item.get("snippet") or item.get("summary") or ""
+        if isinstance(snippet, str) and len(snippet) > OPEN_SOURCE_MAX_CHARS:
+            item["snippet"] = snippet[:OPEN_SOURCE_MAX_CHARS]
+            item["snippet_truncated"] = True
+
     return {
         "success": bool(flat),
         "topic": topic,
         "sources_queried": names,
         "sources_failed": source_errors,
         "result_count": len(flat),
-        "results": results,
+        # "items" is the flat list of every result; "results" only repeats the
+        # per-source grouping, so only the flat list is returned.
         "items": flat,
-        "note": ("These are open-access sources. Cite the URL for each item and check the licence "
-                 "before reusing text. Use download_file or read_web_page for the full document."),
+        "note": ("Open-access sources. Cite each item's URL; use download_file or read_web_page "
+                 "for the full document."),
         "error": (None if flat else
                   "No results came back. " + ("Sources that failed: " + "; ".join(source_errors)
                                               if source_errors else
@@ -2018,28 +2085,19 @@ async def fetch_open_sources(topic: str, sources: list[str] | None = None,
 
 
 @mcp.tool()
-async def download_image(url: str, max_dimension: int = 1568) -> list[TextContent | ImageContent]:
+async def download_image(url: str, max_dimension: int = DEFAULT_IMAGE_DIMENSION) -> list[TextContent | ImageContent]:
     """Download an image from a public URL and show it to Claude (vision).
 
     Use this whenever the user shares a link to a picture/photo/diagram and
     wants Claude to look at it. Returns a metadata text block (source,
-    dimensions, licence verdict) followed by the image itself. Supported:
-    JPG, PNG, WebP, GIF (first frame), BMP, TIFF. SVG and HEIC/AVIF may fail
-    to decode — for SVG use download_file to read the markup instead.
-    Images are resized so the longest side is at most max_dimension pixels
-    (default 1568, the sweet spot for model vision) and capped at 15 MB.
-
-    Copyright: open-licence/trusted-open images are marked safe to use with
-    attribution. If no open licence can be detected the image is still shown
-    for viewing/analysis, but license_status will be 'unknown_license' —
-    warn the user not to reuse/republish it until the licence is verified.
-    Pirated/paywalled sources and robots.txt-blocked URLs are refused.
+    dimensions, licence verdict) followed by the image itself. Resized so the
+    longest side is at most max_dimension pixels.
 
     Args:
         url: Direct http(s) URL of the image file.
         max_dimension: Longest side (pixels) after resizing, 512–2048.
     """
-    max_dimension = max(512, min(int(max_dimension or 1568), 2048))
+    max_dimension = max(512, min(int(max_dimension or DEFAULT_IMAGE_DIMENSION), 2048))
     try:
         fetched = await _fetch_bytes(url, MAX_DOWNLOAD_BYTES, timeout=30)
     except Exception as exc:
@@ -2082,12 +2140,9 @@ async def download_image(url: str, max_dimension: int = 1568) -> list[TextConten
         })]
 
     if license_status in ("open_license_detected", "trusted_open_source"):
-        copyright_note = ("Open licence / trusted open source detected — safe to use with attribution "
-                          "and while following the licence terms (e.g. CC BY / CC BY-SA).")
+        copyright_note = "Open licence detected - safe to use with attribution."
     else:
-        copyright_note = ("Licence could not be verified from the source — image shown for "
-                          "viewing/analysis only. Verify the licence before any reuse, "
-                          "republication, or commercial use; do not assume it is free to use.")
+        copyright_note = "Licence not verified - shown for analysis only; check rights before reuse."
     meta = {
         "success": True,
         "kind": "image",
@@ -2111,8 +2166,7 @@ async def download_image(url: str, max_dimension: int = 1568) -> list[TextConten
 async def inspect_media_url(url: str) -> dict:
     """Inspect an image/video URL WITHOUT downloading its content: reports
     media kind, content type/length (via a HEAD request when the server
-    allows it), robots.txt result and the licence verdict. Call this before
-    download_image/download_video_frames for unfamiliar sources.
+    allows it), robots.txt result and the licence verdict.
 
     Args:
         url: The http(s) URL to inspect.
@@ -2188,35 +2242,24 @@ async def inspect_media_url(url: str) -> dict:
 
 @mcp.tool()
 async def download_video_frames(
-    url: str, frame_count: int = 4, max_dimension: int = 1280
+    url: str, frame_count: int = DEFAULT_FRAME_COUNT, max_dimension: int = DEFAULT_FRAME_DIMENSION
 ) -> list[TextContent | ImageContent]:
-    """Analyse a video file from a public URL by extracting representative frames.
+    """Analyse a video file by extracting representative frames.
 
-    MCP cannot carry raw video to the model, so this tool downloads the video
-    (direct .mp4/.mov/.webm/.mkv/.avi file URLs), extracts frame_count evenly
-    spaced frames (default 4, max 8), and returns them as images Claude can
-    see — plus the video's duration/streams info and any embedded subtitles
-    as text. Use it to describe, summarise or answer questions about a video,
-    or to find a specific scene timestamp.
+    Downloads the video and returns frame_count evenly spaced frames as images
+    Claude can see, plus the video's metadata (resolution, fps, codec) and any
+    embedded subtitles as text. Use it to describe, summarise or answer
+    questions about a video.
 
-    Limits: files up to MAX_VIDEO_MB (50 MB by default); frame extracts are
-    resized to max_dimension (default 1280). Only direct file URLs work —
-    YouTube/Vimeo *page* URLs do not (those sites require their own players
-    and scraping them is against their terms). For captions/transcripts on
-    supported open videos, embedded subtitle tracks are extracted when present.
-
-    Copyright: same policy as download_image — open/trusted sources are
-    marked safe with attribution; unknown-licence videos are returned as
-    frames for analysis only with a verification warning. Pirated sources
-    and robots.txt-blocked URLs are refused.
+    To find a specific moment, use find_video_moment instead.
 
     Args:
         url: Direct http(s) URL of the video file.
         frame_count: Number of frames to extract (1–8).
         max_dimension: Longest side (pixels) of each returned frame, 512–2048.
     """
-    frame_count = max(1, min(int(frame_count or 4), 8))
-    max_dimension = max(512, min(int(max_dimension or 1280), 2048))
+    frame_count = max(1, min(int(frame_count or DEFAULT_FRAME_COUNT), 8))
+    max_dimension = max(512, min(int(max_dimension or DEFAULT_FRAME_DIMENSION), 2048))
 
     def _fail(payload: dict) -> list[TextContent | ImageContent]:
         return [_text_content(payload)]
@@ -2281,10 +2324,9 @@ async def download_video_frames(
             })
 
         if license_status in ("open_license_detected", "trusted_open_source"):
-            copyright_note = ("Open licence / trusted open source — frames may be used with attribution "
-                              "and while following the licence terms.")
+            copyright_note = "Open licence detected - frames may be used with attribution."
         else:
-            copyright_note = ("Licence could not be verified — frames/subtitles are for analysis only. "
+            copyright_note = ("Licence not verified - frames/subtitles are for analysis only. "
                               "Verify the licence before any reuse or republication; do not assume "
                               "the video is free to use.")
         meta = {
@@ -2322,46 +2364,54 @@ async def download_video_frames(
 async def find_video_moment(
     url: str,
     query: str | None = None,
-    around_seconds: float | None = None,
-    window_seconds: float = 10.0,
-    frame_count: int = 6,
-    max_dimension: int = 1280,
     match: str = "any",
+    frame_count: int = DEFAULT_FRAME_COUNT,
+    max_dimension: int = DEFAULT_FRAME_DIMENSION,
 ) -> list[TextContent | ImageContent]:
     """Find the moment in a video where something happens and show that section.
 
-    Two ways to use it:
+    Pass `query` to describe what to look for ("the title slide"), a timestamp
+    ("95" or "1m35s") to jump straight there, or a bare mode word ("scene",
+    "silence", "black", "speech"). Returns a filmstrip of timestamped frames
+    plus an outline of the video's structure (scene cuts, black gaps, silent
+    stretches).
 
-    1. **Search by appearance** - pass `query` describing what to look for
-       ("the title slide", "a person holding a chart", "a whiteboard with
-       writing"). The video is scanned for scene cuts, black frames and
-       silence, and the most likely sections are returned as frames.
-    2. **Jump to a time** - pass `around_seconds` (e.g. 95 for 1m35s) to get
-       the frames around that exact point.
-
-    Either way you get a short filmstrip of frames plus a timestamped outline
-    of the whole video (scene cuts, black gaps and silent stretches), so you
-    can tell *where* the interesting part is and how the video is structured.
-
-    Use this when you need to find something specific in a long video.
-    Use download_video_frames for a general overview of the whole video.
-
-    Limits: direct video file URLs only (YouTube/Vimeo page links are not
-    supported). Files up to MAX_VIDEO_MB (50 MB by default).
+    Use this to locate something specific in a long video; use
+    download_video_frames for a general overview.
 
     Args:
         url: Direct http(s) URL of the video file.
-        query: What to look for, in plain words.
-        around_seconds: Jump to this timestamp instead of searching.
-        window_seconds: How much of the video around the hit to show.
+        query: What to look for, in plain words, a timestamp, or a mode word.
+        match: "any", "scene" (cut points), "black" (dark/fade gaps),
+               "silence" (quiet stretches) or "speech" (where audio is).
         frame_count: Frames to return (2–12).
         max_dimension: Longest side (pixels) of each frame, 512–2048.
-        match: "any", "scene" (cut points only), "black" (dark/fade gaps),
-               "silence" (quiet stretches) or "speech" (where audio is).
     """
-    frame_count = max(2, min(int(frame_count or 6), 12))
-    max_dimension = max(512, min(int(max_dimension or 1280), 2048))
-    window_seconds = max(1.0, min(float(window_seconds or 10.0), 120.0))
+    # A query may be plain text ("the title slide"), a timestamp ("95",
+    # "1m35s"), or a bare mode word ("scene", "silence"). Split those cases
+    # here so the caller needs one argument.
+    around_seconds: float | None = None
+    if query:
+        parsed = _parse_timestamp_query(query)
+        if parsed is not None:
+            around_seconds = parsed
+            query = None
+        else:
+            word = query.strip().lower().split()[0] if query.strip() else ""
+            mode = {
+                "scene": "scene", "scenes": "scene", "cut": "scene", "cuts": "scene",
+                "change": "scene", "changes": "scene",
+                "black": "black", "fade": "black", "fades": "black", "dark": "black",
+                "silence": "silence", "silent": "silence", "quiet": "silence",
+                "speech": "speech", "talking": "speech", "voice": "speech",
+                "talk": "speech",
+            }.get(word)
+            if mode and match == "any":
+                match = mode
+                query = None
+    frame_count = max(2, min(int(frame_count or DEFAULT_FRAME_COUNT), 12))
+    max_dimension = max(512, min(int(max_dimension or DEFAULT_FRAME_DIMENSION), 2048))
+    window_seconds = VIDEO_WINDOW_SECONDS
     match = (match or "any").strip().lower()
     if match not in ("any", "scene", "black", "silence", "speech"):
         return [_text_content({
@@ -2501,27 +2551,23 @@ async def find_video_moment(
             "match_mode": match,
             "duration_seconds": round(duration, 2) if duration else None,
             "video": meta,
-            "scene_changes": len(scenes),
-            "scene_change_timestamps": [round(t, 2) for t in scenes[:30]],
+            # The outline already lists every scene change, so the separate
+            # timestamp list would just repeat it.
+            "outline": outline[:40],
+            "scene_change_count": len(scenes),
             "black_intervals": [{k: round(v, 2) if isinstance(v, float) else v
-                                 for k, v in b.items()} for b in blacks[:15]],
+                                 for k, v in b.items()} for b in blacks[:8]],
             "silence_intervals": [{k: round(v, 2) if isinstance(v, float) else v
-                                   for k, v in s.items()} for s in silences[:15]],
+                                   for k, v in s.items()} for s in silences[:8]],
             "has_embedded_subtitles": bool(subtitles),
-            "subtitles_preview": (subtitles[:1200] or None),
-            "outline": outline[:60],
+            "subtitles_preview": (subtitles[:800] or None),
             "sections_found": returned,
             "license_status": license_status,
             "license_detected": licence_label or None,
-            "license_evidence": evidence or None,
             "copyright_note": ("Open licence / trusted open source — frames may be used with attribution. "
                                if license_status in ("open_license_detected", "trusted_open_source") else
                                "Licence could not be verified — frames are for analysis only. Verify "
                                "rights before any reuse or republication."),
-            "how_to_use": ("The frames above are returned in order, each labelled with its timestamp in the "
-                           "text block. Read them together with the outline to locate the moment, then "
-                           "use download_video_frames for a general overview or ask again with a different "
-                           "around_seconds value to zoom in further."),
         }
         if not returned:
             summary["success"] = False
@@ -2545,16 +2591,10 @@ async def transcribe_audio(url: str, language: str | None = None, max_minutes: i
 
     Accepts direct URLs to audio files (mp3, m4a, wav, ogg, flac) or video
     files (mp4, webm, mov) - for a video the audio track is extracted first.
-    The transcript comes back as plain text, which Claude can then summarise,
-    translate or quote from.
+    Returns the transcript as plain text.
 
-    Requires speech-to-text to be configured on the server (the deployment
-    owner sets TRANSCRIBE_API_KEY). If it is not configured this tool says so
-    clearly and suggests alternatives.
-
-    Prefer download_video_frames for videos whose captions you want to read -
-    it extracts embedded subtitle tracks without needing any API key, and
-    works for open-licence videos that allow it.
+    For videos with embedded captions, download_video_frames is cheaper - it
+    needs no API key.
 
     Args:
         url: Direct http(s) URL of the audio or video file.
@@ -2632,6 +2672,10 @@ async def transcribe_audio(url: str, language: str | None = None, max_minutes: i
                 os.unlink(wav_path)
             except OSError:
                 pass
+
+
+# Every tool is registered by now, so the schema trim can run.
+_slim_tool_schemas()
 
 
 # --------------------------------------------------------------------------

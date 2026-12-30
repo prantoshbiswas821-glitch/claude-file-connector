@@ -187,20 +187,23 @@ def main():
         print("  result_count:", result.get("result_count"))
         print("  sources_failed:", result.get("sources_failed"))
 
-        blocks = {b["source"]: b for b in result.get("results", [])}
+        # The tool returns one flat "items" list; group it by source here.
+        blocks: dict = {}
+        for item in result.get("items", []):
+            blocks.setdefault(str(item.get("source", "")).lower(), []).append(item)
         for expected in ("wikipedia", "arxiv", "crossref"):
-            block = blocks.get(expected)
-            ok = block is not None and not block.get("error") and block.get("items")
+            block_items = blocks.get(expected)
+            ok = bool(block_items)
             print(f"  {'PASS' if ok else 'FAIL'}  {expected} returned items")
             if not ok:
                 failures += 1
             else:
-                item = block["items"][0]
+                item = block_items[0]
                 print(f"        title: {item.get('title')[:64]}")
                 print(f"        url:   {item.get('url')[:72]}")
 
         print("\n=== wikipedia snippet is stripped of HTML ===")
-        wiki_items = blocks.get("wikipedia", {}).get("items", [])
+        wiki_items = blocks.get("wikipedia", [])
         if wiki_items:
             snippet = wiki_items[0].get("snippet", "")
             ok = "<span>" not in snippet and "Machine intelligence" in snippet
@@ -209,7 +212,7 @@ def main():
                 failures += 1
 
         print("\n=== arxiv abstract present ===")
-        arxiv_items = blocks.get("arxiv", {}).get("items", [])
+        arxiv_items = blocks.get("arxiv", [])
         if arxiv_items:
             ok = "gene editing" in arxiv_items[0].get("snippet", "").lower()
             print(f"  {'PASS' if ok else 'FAIL'}  {arxiv_items[0].get('snippet')[:70]!r}")
@@ -217,7 +220,7 @@ def main():
                 failures += 1
 
         print("\n=== crossref abstract is stripped of XML ===")
-        crossref_items = blocks.get("crossref", {}).get("items", [])
+        crossref_items = blocks.get("crossref", [])
         if crossref_items:
             snippet = crossref_items[0].get("snippet", "")
             ok = "<jats:p>" not in snippet and "Findings" in snippet
