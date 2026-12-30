@@ -1,0 +1,37 @@
+name: Verify deployment
+
+# Render deploys automatically from main. This workflow checks that the
+# live service is up and serving the expected tools once a deploy lands.
+# The sandbox this repo is developed in cannot reach Render directly, so the
+# check runs on GitHub's runners instead.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  schedule:
+    # Every six hours, to catch a service that has drifted or gone down.
+    - cron: "17 */6 * * *"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check the deployed service
+        env:
+          CFC_BASE_URL: ${{ vars.CFC_BASE_URL || 'https://claude-file-connector-sycy.onrender.com' }}
+        run: |
+          python tests/verify_deployed.py
+
+      - name: Check the tool schemas stay small
+        run: |
+          python tests/measure_tokens.py
